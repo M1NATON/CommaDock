@@ -23,6 +23,8 @@ actions!(
         CorrectSelection,
         PunctuateSelection,
         TranslateSelection,
+        PreviousOperation,
+        NextOperation,
         HidePopup,
         QuitProoflet
     ]
@@ -34,6 +36,22 @@ enum Operation {
     Translate,
 }
 impl Operation {
+    const ALL: [Self; 3] = [Self::Correct, Self::Punctuation, Self::Translate];
+
+    fn index(self) -> usize {
+        match self {
+            Self::Correct => 0,
+            Self::Punctuation => 1,
+            Self::Translate => 2,
+        }
+    }
+
+    fn step(self, forward: bool) -> Self {
+        let count = Self::ALL.len();
+        let offset = if forward { 1 } else { count - 1 };
+        Self::ALL[(self.index() + offset) % count]
+    }
+
     fn label(self) -> &'static str {
         match self {
             Self::Correct => "Исправить",
@@ -67,10 +85,15 @@ fn icon(bytes: &'static [u8]) -> Icon {
     Icon::default().data(bytes)
 }
 fn punctuation(models: &std::path::Path, text: &str) -> anyhow::Result<String> {
-    match Direction::from_text(text) {
-        Direction::RuEn => Punctuator::load(&models.join("rupunct"))?.restore(text),
-        Direction::EnRu => EnglishPunctuator::load(&models.join("enpunct"))?.restore(text),
-    }
+    let result = match Direction::from_text(text) {
+        Direction::RuEn => Punctuator::load(&models.join("rupunct"))?.restore(text)?,
+        Direction::EnRu => EnglishPunctuator::load(&models.join("enpunct"))?.restore(text)?,
+    };
+    anyhow::ensure!(
+        prooflet_core::punctuation_preserves_words(text, &result),
+        "Пунктуация не должна менять слова"
+    );
+    Ok(result)
 }
 fn transform(
     models: &std::path::Path,
@@ -106,6 +129,8 @@ fn transform(
 /// No editor widgets, persistent history, background polling, or network.
 struct Strip {
     capture: Option<platform::Capture>,
+    focus: FocusHandle,
+    operation_focus: [FocusHandle; 3],
     busy: bool,
     generation: u64,
     notice: Option<SharedString>,
@@ -125,6 +150,13 @@ impl Strip {
             "CommaDock"
         });
         preferences::apply(*cx.global::<Preferences>(), window, cx);
+        let focus = cx.focus_handle();
+        let operation_focus = std::array::from_fn(|_| cx.focus_handle().tab_stop(true));
+        if preview {
+            operation_focus[Operation::Correct.index()].focus(window, cx);
+        } else {
+            focus.focus(window, cx);
+        }
         let models = models_dir();
         let (tx, rx) = async_channel::bounded(2);
         if preview {
@@ -133,7 +165,7 @@ impl Strip {
             platform::hotkeys(tx, test_hotkey, cx.global::<Preferences>().shortcut);
         }
         let activation = cx.observe_window_activation(window, |this, window, _| {
-            if !this.preview && !window.is_window_active() {
+            if !this.preview && !this.busy && !window.is_window_active() {
                 platform::hide_popup(window);
             }
         });
@@ -173,16 +205,28 @@ impl Strip {
                         this.fallback = None;
                         match message {
                             Ok(capture) => {
+                                // The hotkey capture is asynchronous: do not activate the popup
+                                // after the user has switched to another application.
+                                if !platform::popup_id(window)
+                                    .ok()
+                                    .is_some_and(|id| platform::context_matches(&capture, id))
+                                {
+                                    platform::hide_popup(window);
+                                    cx.notify();
+                                    return;
+                                }
                                 let position = platform::show_popup(window, capture.anchor());
                                 if position.is_err() {
                                     window.activate_window();
                                 }
                                 this.capture = Some(capture);
+                                this.focus_operation(Operation::Correct, window, cx);
                             }
                             Err(err) => {
                                 this.notice = Some("Выдели текст в другом приложении".into());
                                 this.detail = Some(err.into());
                                 let _ = platform::show_popup(window, &platform::cursor_anchor());
+                                this.focus.focus(window, cx);
                             }
                         }
                         cx.notify();
@@ -195,6 +239,8 @@ impl Strip {
         });
         Self {
             capture: None,
+            focus,
+            operation_focus,
             busy: false,
             generation: 0,
             notice: None,
@@ -207,7 +253,30 @@ impl Strip {
             _activation: activation,
         }
     }
+    fn ready(&self) -> bool {
+        (self.capture.is_some() || self.preview) && self.notice.is_none() && !self.busy
+    }
+    fn focused_operation(&self, window: &Window) -> Operation {
+        Operation::ALL
+            .into_iter()
+            .find(|operation| self.operation_focus[operation.index()].is_focused(window))
+            .unwrap_or(Operation::Correct)
+    }
+    fn focus_operation(&self, operation: Operation, window: &mut Window, cx: &mut Context<Self>) {
+        self.operation_focus[operation.index()].focus(window, cx);
+        cx.notify();
+    }
+    fn navigate(&self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.ready() {
+            self.focus_operation(self.focused_operation(window).step(forward), window, cx);
+        } else if forward {
+            window.focus_next(cx);
+        } else {
+            window.focus_prev(cx);
+        }
+    }
     fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus.focus(window, cx);
         self.generation = self.generation.wrapping_add(1);
         self.capture = None;
         self.notice = None;
@@ -221,6 +290,9 @@ impl Strip {
         }
     }
     fn finish_notice(&mut self, text: &'static str, error: Option<String>, cx: &mut Context<Self>) {
+        if self.test_hotkey {
+            eprintln!("Test state: {} {:?}", text, error);
+        }
         self.busy = false;
         self.notice = Some(text.into());
         self.detail = error.map(Into::into);
@@ -242,8 +314,15 @@ impl Strip {
         .detach();
     }
     fn start(&mut self, op: Operation, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy {
+        if !self.ready() {
             return;
+        }
+        if self.test_hotkey {
+            eprintln!(
+                "Test operation {} editable={}",
+                op.id(),
+                self.capture.as_ref().is_some_and(|c| c.editable())
+            );
         }
         let capture = self.capture.clone();
         let source = match &capture {
@@ -261,6 +340,8 @@ impl Strip {
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
         self.busy = true;
+        // The action buttons disappear during work; keep Escape on the live root.
+        self.focus.focus(window, cx);
         self.notice = Some(
             match op {
                 Operation::Correct => "Исправляю…",
@@ -302,6 +383,7 @@ impl Strip {
                     if !platform::context_matches(&capture, popup) {
                         this.fallback = Some(answer);
                         this.finish_notice("Фокус изменился · результат готов", None, cx);
+                        platform::hide_popup(window);
                         return None;
                     }
                     if prefs.copy_only || !capture.editable() {
@@ -335,6 +417,7 @@ impl Strip {
             let Ok(Some((capture, sequence))) = clipboard_job else {
                 return;
             };
+            let source_context = capture.clone();
             let job = cx.background_executor().spawn(async move {
                 platform::replace_selection(&capture, sequence, popup).map_err(|e| e.to_string())
             });
@@ -346,6 +429,9 @@ impl Strip {
                 }
                 match result {
                     Ok(()) => {
+                        if this.test_hotkey {
+                            eprintln!("Test replacement sent");
+                        }
                         this.capture = None;
                         this.notice = None;
                         this.detail = None;
@@ -354,6 +440,9 @@ impl Strip {
                     }
                     Err(e) => {
                         this.finish_notice("Не вставлено · скопировано", Some(e), cx);
+                        if !platform::context_matches(&source_context, popup) {
+                            platform::hide_popup(window);
+                        }
                     }
                 }
                 cx.notify();
@@ -361,26 +450,31 @@ impl Strip {
         })
         .detach();
     }
-    fn button(&self, op: Operation, cx: &mut Context<Self>) -> Button {
+    fn button(&self, op: Operation, window: &Window, cx: &mut Context<Self>) -> Button {
         let button = Button::new(op.id())
             .small()
             .tooltip(op.tooltip())
             .accessibility_label(op.label())
-            .disabled(self.busy);
+            .track_focus(&self.operation_focus[op.index()])
+            .disabled(!self.ready());
+        let button = if self.focused_operation(window) == op {
+            button.primary()
+        } else {
+            button.ghost()
+        };
         let button = match op {
             Operation::Correct => button
-                .primary()
                 .icon(icon(include_bytes!("../assets/brand.svg")).text_color(cx.theme().ring))
                 .label(op.label()),
-            Operation::Punctuation => button.ghost().label(op.label()),
-            Operation::Translate => button.ghost().icon(op.icon()).label(op.label()),
+            Operation::Punctuation => button.label(op.label()),
+            Operation::Translate => button.icon(op.icon()).label(op.label()),
         };
         button.on_click(cx.listener(move |this, _, w, cx| this.start(op, w, cx)))
     }
 }
 impl Render for Strip {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let ready = (self.capture.is_some() || self.preview) && self.notice.is_none() && !self.busy;
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let ready = self.ready();
         div()
             .size_full()
             .flex()
@@ -391,7 +485,12 @@ impl Render for Strip {
             .border_color(cx.theme().border)
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
+            .track_focus(&self.focus)
             .key_context("Prooflet")
+            .on_action(
+                cx.listener(|this, _: &PreviousOperation, w, cx| this.navigate(false, w, cx)),
+            )
+            .on_action(cx.listener(|this, _: &NextOperation, w, cx| this.navigate(true, w, cx)))
             .on_action(cx.listener(|this, _: &CorrectSelection, w, cx| {
                 this.start(Operation::Correct, w, cx)
             }))
@@ -408,10 +507,10 @@ impl Render for Strip {
                 }
             }))
             .when(ready, |view| {
-                view.child(self.button(Operation::Correct, cx))
-                    .child(self.button(Operation::Punctuation, cx))
+                view.child(self.button(Operation::Correct, window, cx))
+                    .child(self.button(Operation::Punctuation, window, cx))
                     .child(div().mx_1().h_4().w(px(1.)).bg(cx.theme().border))
-                    .child(self.button(Operation::Translate, cx))
+                    .child(self.button(Operation::Translate, window, cx))
             })
             .when(!ready, |view| {
                 view.child(
@@ -425,7 +524,7 @@ impl Render for Strip {
                         .child(
                             Label::new(self.notice.clone().unwrap_or_else(|| {
                                 if self.test_hotkey {
-                                    "Выдели текст · Alt+Shift+Q".into()
+                                    "Выдели текст · Alt+Q".into()
                                 } else {
                                     format!(
                                         "Выдели текст · {}",
@@ -524,6 +623,10 @@ fn main() {
             KeyBinding::new("ctrl-1", CorrectSelection, Some("Prooflet")),
             KeyBinding::new("ctrl-2", PunctuateSelection, Some("Prooflet")),
             KeyBinding::new("ctrl-3", TranslateSelection, Some("Prooflet")),
+            KeyBinding::new("left", PreviousOperation, Some("Prooflet")),
+            KeyBinding::new("shift-tab", PreviousOperation, Some("Prooflet")),
+            KeyBinding::new("right", NextOperation, Some("Prooflet")),
+            KeyBinding::new("tab", NextOperation, Some("Prooflet")),
             KeyBinding::new("escape", HidePopup, Some("Prooflet")),
             KeyBinding::new("ctrl-shift-q", QuitProoflet, Some("Prooflet")),
         ]);
@@ -582,4 +685,19 @@ fn self_test() -> anyhow::Result<()> {
     println!("RU spelling: {ru}");
     anyhow::ensure!(ru != "Я палучил сообшение.", "RU spelling unchanged");
     Ok(())
+}
+
+#[cfg(test)]
+mod keyboard_tests {
+    use super::Operation;
+
+    #[test]
+    fn operation_navigation_wraps_both_directions() {
+        for (index, operation) in Operation::ALL.into_iter().enumerate() {
+            assert!(operation.index() == index);
+            assert!(operation.step(true) == Operation::ALL[(index + 1) % 3]);
+            assert!(operation.step(false) == Operation::ALL[(index + 2) % 3]);
+            assert!(operation.step(true).step(false) == operation);
+        }
+    }
 }

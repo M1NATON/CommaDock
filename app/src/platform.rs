@@ -28,15 +28,17 @@ mod win {
             },
             UI::{
                 Accessibility::{
-                    CUIAutomation, IUIAutomation, IUIAutomationTextPattern,
-                    IUIAutomationValuePattern, UIA_IsReadOnlyAttributeId, UIA_TextPatternId,
+                    CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationTextPattern,
+                    IUIAutomationValuePattern, TreeScope_Children, UIA_DocumentControlTypeId,
+                    UIA_EditControlTypeId, UIA_IsReadOnlyAttributeId, UIA_TextPatternId,
                     UIA_ValuePatternId,
                 },
                 Input::KeyboardAndMouse::{
-                    GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS,
-                    KEYBDINPUT, KEYEVENTF_KEYUP, MOD_ALT, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey,
-                    SendInput, UnregisterHotKey, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
-                    VK_V,
+                    GetAsyncKeyState, GetLastInputInfo, INPUT, INPUT_0, INPUT_KEYBOARD,
+                    KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, LASTINPUTINFO, MOD_ALT,
+                    MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey, SendInput, UnregisterHotKey,
+                    VIRTUAL_KEY, VK_CONTROL, VK_LEFT, VK_LWIN, VK_MENU, VK_RETURN, VK_RIGHT,
+                    VK_RWIN, VK_SHIFT, VK_TAB, VK_V,
                 },
                 WindowsAndMessaging::{
                     GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowRect,
@@ -122,7 +124,7 @@ mod win {
                     let answer = ptr.to_string();
                     CoTaskMemFree(Some(ptr.0.cast()));
                     let answer = answer?;
-                    if !answer.is_empty() && answer != word {
+                    if answer != word && prooflet_core::safe_spelling_suggestion(&word, &answer) {
                         edits.push((a, b, answer.encode_utf16().collect::<Vec<_>>()));
                     }
                 }
@@ -207,40 +209,33 @@ mod win {
             answer
         }
     }
-    unsafe fn selected() -> Result<Capture> {
+    /// Extract selection from one concrete element. Never read a password or
+    /// another process, and do not infer editability from mere selection.
+    unsafe fn capture_element(
+        field: &IUIAutomationElement,
+        hwnd: HWND,
+        pid: i32,
+    ) -> Result<Capture> {
         unsafe {
-            let hwnd = GetForegroundWindow();
-            ensure!(!hwnd.0.is_null(), "Не найдено активное окно");
-            let automation: IUIAutomation =
-                CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
-            let focused = automation.GetFocusedElement()?;
             ensure!(
-                !focused.CurrentIsPassword()?.as_bool(),
+                field.CurrentProcessId()? == pid,
+                "Выделение в другом процессе"
+            );
+            ensure!(
+                !field.CurrentIsPassword()?.as_bool(),
                 "Поля паролей не поддерживаются"
             );
-            let pid = focused.CurrentProcessId()?;
-            ensure!(
-                pid != std::process::id() as i32,
-                "Выдели текст в другом приложении"
-            );
-            let mut hwnd_pid = 0;
-            GetWindowThreadProcessId(hwnd, Some(&mut hwnd_pid));
-            ensure!(
-                hwnd_pid == pid as u32,
-                "Выделение не относится к активному окну"
-            );
-            let field_id = array::<i32>(focused.GetRuntimeId()?, 128)?;
+            let field_id = array::<i32>(field.GetRuntimeId()?, 128)?;
             ensure!(!field_id.is_empty(), "Не удалось установить identity поля");
-            let pattern: IUIAutomationTextPattern = focused
+            let pattern: IUIAutomationTextPattern = field
                 .GetCurrentPatternAs(UIA_TextPatternId)
-                .context("Приложение не предоставляет выделение. Вставь текст вручную.")?;
+                .context("Приложение не предоставляет выделение")?;
             let selection = pattern.GetSelection()?;
             ensure!(selection.Length()? == 1, "Выдели один фрагмент");
             let range = selection.GetElement(0)?;
             let mut readonly_attr = None;
             let mut readonly_value = None;
             if let Ok(mut value) = range.GetAttributeValue(UIA_IsReadOnlyAttributeId) {
-                // An unsupported/mixed attribute returns a non-Boolean variant. Do not guess.
                 let a = &*value.Anonymous.Anonymous;
                 if a.vt == VT_BOOL {
                     readonly_attr = Some(a.Anonymous.boolVal.0 != 0);
@@ -248,7 +243,7 @@ mod win {
                 let _ = VariantClear(&mut value);
             }
             if let Ok(v) =
-                focused.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                field.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
             {
                 if let Ok(ro) = v.CurrentIsReadOnly() {
                     readonly_value = Some(ro.as_bool());
@@ -256,7 +251,8 @@ mod win {
             }
             let editable = !matches!(readonly_attr, Some(true))
                 && !matches!(readonly_value, Some(true))
-                && (matches!(readonly_attr, Some(false)) || matches!(readonly_value, Some(false)));
+                && (matches!(readonly_attr, Some(false)) || matches!(readonly_value, Some(false)))
+                && field.CurrentIsEnabled()?.as_bool();
             let text = range
                 .GetText(prooflet_core::MAX_INPUT as i32 + 1)?
                 .to_string();
@@ -282,7 +278,6 @@ mod win {
                     }
                 }
             }
-            ensure!(GetForegroundWindow() == hwnd, "Активное окно изменилось");
             Ok(Capture {
                 text,
                 anchor,
@@ -293,6 +288,103 @@ mod win {
             })
         }
     }
+
+    /// Some providers (notably Qt) put keyboard focus on an outer Edit
+    /// wrapper but expose TextPattern only on its inner Edit child.
+    /// Search only the focused editable subtree, bounded to two levels and
+    /// 32 elements, with an unambiguous single selected range. Never walk
+    /// the whole window or examine sibling controls.
+    unsafe fn child_selection(
+        automation: &IUIAutomation,
+        focus: &IUIAutomationElement,
+        hwnd: HWND,
+        pid: i32,
+    ) -> Result<Capture> {
+        unsafe {
+            let kind = focus.CurrentControlType()?;
+            ensure!(
+                kind == UIA_EditControlTypeId || kind == UIA_DocumentControlTypeId,
+                "Выдели текст в редактируемом поле"
+            );
+            let condition = automation.CreateTrueCondition()?;
+            let mut frontier = vec![focus.clone()];
+            let mut inspected = 0;
+            let mut found = None;
+            for _ in 0..2 {
+                let mut next = Vec::new();
+                for parent in frontier {
+                    let children = parent.FindAll(TreeScope_Children, &condition)?;
+                    let n = children.Length()?;
+                    ensure!(
+                        n >= 0 && inspected + n <= 32,
+                        "Слишком сложная структура поля"
+                    );
+                    inspected += n;
+                    for i in 0..n {
+                        let child = children.GetElement(i)?;
+                        // Closed on any unknown protection or identity.
+                        if child.CurrentProcessId().ok() != Some(pid)
+                            || child.CurrentIsPassword().ok().is_none_or(|v| v.as_bool())
+                        {
+                            continue;
+                        }
+                        let ty = child.CurrentControlType()?;
+                        if ty == UIA_EditControlTypeId || ty == UIA_DocumentControlTypeId {
+                            if let Ok(capture) = capture_element(&child, hwnd, pid) {
+                                ensure!(found.is_none(), "Неоднозначное выделение");
+                                found = Some(capture);
+                            }
+                        }
+                        next.push(child);
+                    }
+                }
+                frontier = next;
+            }
+            found.context("Приложение не предоставляет выделение в поле")
+        }
+    }
+
+    unsafe fn selected() -> Result<Capture> {
+        unsafe {
+            let hwnd = GetForegroundWindow();
+            ensure!(!hwnd.0.is_null(), "Не найдено активное окно");
+            let automation: IUIAutomation =
+                CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
+            let focused = automation.GetFocusedElement()?;
+            ensure!(
+                !focused.CurrentIsPassword()?.as_bool(),
+                "Поля паролей не поддерживаются"
+            );
+            let pid = focused.CurrentProcessId()?;
+            ensure!(
+                pid != std::process::id() as i32,
+                "Выдели текст в другом приложении"
+            );
+            let mut hwnd_pid = 0;
+            GetWindowThreadProcessId(hwnd, Some(&mut hwnd_pid));
+            ensure!(
+                hwnd_pid == pid as u32,
+                "Выделение не относится к активному окну"
+            );
+            let focus_id = array::<i32>(focused.GetRuntimeId()?, 128)?;
+            let capture = match capture_element(&focused, hwnd, pid) {
+                Ok(c) => c,
+                Err(primary) => {
+                    child_selection(&automation, &focused, hwnd, pid).map_err(|_| primary)?
+                }
+            };
+            // The provider may have switched focus while resolving the subtree.
+            ensure!(GetForegroundWindow() == hwnd, "Активное окно изменилось");
+            ensure!(
+                !focus_id.is_empty()
+                    && array::<i32>(automation.GetFocusedElement()?.GetRuntimeId()?, 128)?
+                        == focus_id,
+                "Активное поле изменилось"
+            );
+            Ok(capture)
+        }
+    }
+
     fn own_hwnd(window: &gpui_kit::Window) -> Result<HWND> {
         use raw_window_handle::{HasWindowHandle, RawWindowHandle};
         let raw = HasWindowHandle::window_handle(window)
@@ -366,6 +458,8 @@ mod win {
             }
             let _ = ShowWindow(hwnd, SW_SHOW);
             window.activate_window();
+            // A user-triggered hotkey is the only activation path; Windows may still deny foreground focus.
+            let _ = SetForegroundWindow(hwnd);
             Ok(())
         }
     }
@@ -397,42 +491,130 @@ mod win {
                 capture.editable,
                 "Выделение не подтверждено как редактируемое"
             );
-            let foreground = GetForegroundWindow();
+            let activating_keys = [
+                VK_CONTROL,
+                VK_MENU,
+                VK_SHIFT,
+                VK_LWIN,
+                VK_RWIN,
+                VK_RETURN,
+                VK_TAB,
+                VK_LEFT,
+                VK_RIGHT,
+                VIRTUAL_KEY(0x31),
+                VIRTUAL_KEY(0x32),
+                VIRTUAL_KEY(0x33),
+            ];
+            // With keyboard activation, especially Enter, never restore the
+            // source while the triggering key is held: it could submit a chat.
+            for _ in 0..15 {
+                ensure!(
+                    context_matches(capture, popup),
+                    "Фокус перешёл в другое приложение"
+                );
+                if activating_keys
+                    .iter()
+                    .all(|k| GetAsyncKeyState(k.0 as i32) >= 0)
+                {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
             ensure!(
-                foreground == original || foreground.0 as isize == popup,
+                activating_keys
+                    .iter()
+                    .all(|k| GetAsyncKeyState(k.0 as i32) >= 0),
+                "Отпусти клавиши; результат скопирован"
+            );
+            ensure!(
+                context_matches(capture, popup),
                 "Фокус перешёл в другое приложение"
             );
             let mut pid = 0;
             GetWindowThreadProcessId(original, Some(&mut pid));
             ensure!(pid == capture.pid as u32, "Исходное окно закрыто");
             ensure!(!IsIconic(original).as_bool(), "Исходное окно свёрнуто");
-            ensure!(
-                SetForegroundWindow(original).as_bool(),
-                "Не удалось вернуть фокус"
-            );
+            let last_input = || -> Result<u32> {
+                let mut info = LASTINPUTINFO {
+                    cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+                    dwTime: 0,
+                };
+                ensure!(
+                    GetLastInputInfo(&mut info).as_bool(),
+                    "Не удалось проверить ввод"
+                );
+                Ok(info.dwTime)
+            };
+            let input_stamp = last_input()?;
+            if GetForegroundWindow() != original {
+                ensure!(
+                    SetForegroundWindow(original).as_bool(),
+                    "Не удалось вернуть фокус"
+                );
+                // Cross-thread activation may briefly transition through the desktop.
+                // Never send input unless the exact target is foreground; do not
+                // switch again. Any user activity during transition cancels paste.
+                for _ in 0..15 {
+                    ensure!(
+                        last_input()? == input_stamp,
+                        "Пользователь изменил фокус или ввод"
+                    );
+                    if GetForegroundWindow() == original {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+            }
             ensure!(
                 GetForegroundWindow() == original,
                 "Фокус изменился; вставь Ctrl+V вручную"
             );
-            let fresh = selected()?;
+            let mut verified = false;
+            // UI Automation providers may briefly report a stale focused
+            // element right after foreground activation. Bounded recheck only
+            // while our exact source is foreground, never switch again.
+            for attempt in 0..5 {
+                ensure!(
+                    last_input()? == input_stamp,
+                    "Ввод изменился; ничего не вставлено"
+                );
+                ensure!(
+                    GetForegroundWindow() == original,
+                    "Фокус изменился; ничего не вставлено"
+                );
+                ensure!(
+                    GetClipboardSequenceNumber() == clipboard_seq,
+                    "Буфер обмена изменился"
+                );
+                if let Ok(fresh) = selected() {
+                    if fresh.hwnd == capture.hwnd
+                        && fresh.pid == capture.pid
+                        && fresh.field_id == capture.field_id
+                        && fresh.text == capture.text
+                        && fresh.editable
+                    {
+                        verified = true;
+                        break;
+                    }
+                }
+                if attempt < 4 {
+                    std::thread::sleep(std::time::Duration::from_millis(20))
+                }
+            }
             ensure!(
-                fresh.hwnd == capture.hwnd
-                    && fresh.pid == capture.pid
-                    && fresh.field_id == capture.field_id
-                    && fresh.text == capture.text
-                    && fresh.editable,
+                verified,
                 "Исходное выделение изменилось; ничего не вставлено"
             );
             ensure!(
-                GetClipboardSequenceNumber() == clipboard_seq,
-                "Буфер обмена изменился; ничего не вставлено"
+                GetForegroundWindow() == original && GetClipboardSequenceNumber() == clipboard_seq,
+                "Фокус или буфер обмена изменился; ничего не вставлено"
             );
-            for k in [VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN] {
-                ensure!(
-                    GetAsyncKeyState(k.0 as i32) >= 0,
-                    "Отпусти клавиши и повтори"
-                );
-            }
+            ensure!(
+                activating_keys
+                    .iter()
+                    .all(|k| GetAsyncKeyState(k.0 as i32) >= 0),
+                "Клавиши снова нажаты; ничего не вставлено"
+            );
             let key = |vk, up| INPUT {
                 r#type: INPUT_KEYBOARD,
                 Anonymous: INPUT_0 {
@@ -450,6 +632,10 @@ mod win {
                 },
             };
             ensure!(GetForegroundWindow() == original, "Фокус изменился");
+            ensure!(
+                last_input()? == input_stamp,
+                "Ввод изменился; ничего не вставлено"
+            );
             let sent = SendInput(
                 &[
                     key(VK_CONTROL, false),
@@ -554,7 +740,7 @@ mod win {
                 }
             };
             unsafe {
-                let shortcut = if test { Shortcut::AltShiftQ } else { shortcut };
+                let shortcut = if test { Shortcut::AltQ } else { shortcut };
                 let modifiers = match shortcut {
                     Shortcut::AltQ => MOD_ALT,
                     Shortcut::CtrlAltQ => MOD_CONTROL | MOD_ALT,

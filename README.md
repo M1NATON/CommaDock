@@ -22,6 +22,7 @@ inference is needed.
 - Russian and English spelling via installed Windows spell-check dictionaries.
 - Local punctuation/capitalization models and bidirectional Russian-English translation.
 - No separate text editor or document history.
+- Conservative punctuation and local single-word spelling corrections; ambiguous boundaries are not forced into questions or exclamations.
 - A system tray icon, with settings and clean exit.
 - Configurable shortcut, appearance, translation target, and replace/copy mode.
 - Guarded direct replacement; if the selection or focus changed, the app refuses to paste.
@@ -33,13 +34,13 @@ rich-text markup. No automatic message submission is performed.
 
 ## Usage
 
-Start CommaDock; it lives in the Windows notification area. Right-click the tray icon for Settings or Exit. Select text, press the configured shortcut (Alt+Q by default), and select Correct, Punctuation or Translate. In Settings you can choose System, Light or Dark appearance, automatic or fixed translation target, and direct replacement or clipboard-only mode. Shortcut changes apply after restarting the app. A second launch opens the existing settings instead of starting another instance.
+Start CommaDock; it lives in the Windows notification area. Right-click the tray icon for Settings or Exit. Select text, press the configured shortcut (Alt+Q by default), and select Correct, Punctuation or Translate. Navigate with Left/Right or Tab/Shift+Tab and apply with Enter; Escape closes the toolbar. In Settings you can choose System, Light or Dark appearance, automatic or fixed translation target, and direct replacement or clipboard-only mode. Shortcut changes apply after restarting the app. A second launch opens the existing settings instead of starting another instance.
 
 ## Download for Windows
 
-**[Get CommaDock 0.1.0 — Windows x64 setup](https://github.com/M1NATON/CommaDock/releases/tag/v0.1.0)**
+**[Get CommaDock 0.2.0 — Windows x64 setup](https://github.com/M1NATON/CommaDock/releases/tag/v0.2.0)**
 
-Choose `CommaDock-Setup-0.1.0-x64.exe`. The per-user installer needs internet once to download about 32 MB of Russian punctuation model files directly from a pinned Hugging Face revision, with SHA-256 verification. After installation, spelling, punctuation and translation work offline. No administrator rights, account, API key, Python or Rust are needed to run it. An unsigned installer may display a Windows SmartScreen prompt; the release includes a SHA-256 checksum. Do not disable your device's protections.
+Choose `CommaDock-Setup-0.2.0-x64.exe`. The per-user installer needs internet once to download about 32 MB of Russian punctuation model files directly from a pinned Hugging Face revision, with SHA-256 verification. After installation, spelling, punctuation and translation work offline. No administrator rights, account, API key, Python or Rust are needed to run it. An unsigned installer may display a Windows SmartScreen prompt; the release includes a SHA-256 checksum. Do not disable your device's protections.
 
 Windows 10 version 2004 (build 19041) or later, or Windows 11, x64 only. Exit CommaDock from its tray menu before installing an update. Settings are retained on uninstall.
 

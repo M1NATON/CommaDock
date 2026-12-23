@@ -134,27 +134,35 @@ impl Punctuator {
                 shape.len() == 3 && shape[2] == 33 && scores.len() == n * 33,
                 "Неожиданный формат модели"
             );
-            let mut labels = vec![None; spans.len()];
+            let mut predictions = vec![RuPrediction::none(); spans.len()];
+            let mut seen = vec![false; spans.len()];
             for (i, w) in encoded.get_word_ids().iter().enumerate() {
                 if let Some(w) = w.and_then(|w| usize::try_from(w).ok()) {
-                    if w < labels.len() && labels[w].is_none() {
-                        labels[w] = scores[i * 33..(i + 1) * 33]
-                            .iter()
-                            .enumerate()
-                            .max_by(|a, b| a.1.total_cmp(b.1))
-                            .map(|(j, _)| j);
+                    if w < predictions.len() && !seen[w] {
+                        predictions[w] = RuPrediction::from_logits(&scores[i * 33..(i + 1) * 33]);
+                        seen[w] = true;
                     }
                 }
             }
+            ensure!(seen.iter().all(|v| *v), "Модель не вернула метку для слова");
             let mut offset = 0;
+            let mut sentence_start = true;
+            let mut question_cue = false;
+            let mut after_soft_boundary = false;
             for (i, (a, b)) in spans.iter().copied().enumerate() {
                 result.push_str(&line[offset..a]);
                 let word = &line[a..b];
                 let next = spans.get(i + 1).map(|p| p.0).unwrap_or(line.len());
                 let after = &line[b..next];
-                let label = labels[i].unwrap_or(31);
-                result.push_str(&restore_case(word, label % 3));
-                if !after.chars().any(|c| {
+                let p = predictions[i];
+                let title = sentence_start
+                    || (p.title >= 0.94 && !after_soft_boundary && !introductory_ru(word));
+                result.push_str(&restore_case(word, if title { 0 } else { 1 }));
+                question_cue |= question_cue_ru(word);
+                let following_intro = spans
+                    .get(i + 1)
+                    .is_some_and(|&(x, y)| introductory_ru(&line[x..y]));
+                let existing = after.chars().any(|c| {
                     matches!(
                         c,
                         '.' | ','
@@ -176,24 +184,35 @@ impl Punctuator {
                             | '»'
                             | '"'
                     )
-                }) {
-                    // Hyphen/dash require word-aware spacing; preview rather than forcing join.
-                    let punctuation = match label / 3 {
-                        0 => ".",
-                        1 => ",",
-                        2 => "?",
-                        3 => " —",
-                        4 => "!",
-                        5 => ":",
-                        6 => ";",
-                        7 => "-",
-                        8 => "?!",
-                        9 => "…",
-                        _ => "",
-                    };
-                    if punctuation != "-" {
-                        result.push_str(punctuation);
-                    }
+                });
+                let punct = if existing {
+                    10
+                } else {
+                    conservative_ru_punctuation(
+                        p,
+                        i + 1 == spans.len(),
+                        question_cue,
+                        following_intro,
+                    )
+                };
+                let mark = match punct {
+                    0 => ".",
+                    1 => ",",
+                    2 => "?",
+                    3 => " —",
+                    4 => "!",
+                    5 => ":",
+                    6 => ";",
+                    8 => "?!",
+                    9 => "…",
+                    _ => "",
+                };
+                result.push_str(mark);
+                sentence_start = matches!(punct, 0 | 2 | 4 | 8 | 9) || has_sentence_boundary(after);
+                after_soft_boundary = matches!(punct, 1 | 3 | 5 | 6)
+                    || after.chars().any(|c| matches!(c, ',' | '—' | ':' | ';'));
+                if sentence_start {
+                    question_cue = false;
                 }
                 offset = b;
             }
@@ -202,6 +221,197 @@ impl Punctuator {
         Ok(result)
     }
 }
+/// A spelling engine may propose arbitrary substitutions. Accept only a local
+/// single-word typo fix in the same alphabet, never a rewrite or a split/join.
+pub fn safe_spelling_suggestion(word: &str, suggestion: &str) -> bool {
+    fn script(c: char) -> u8 {
+        if c.is_ascii_alphabetic() {
+            1
+        } else if ('\u{0400}'..='\u{052f}').contains(&c) && c.is_alphabetic() {
+            2
+        } else {
+            0
+        }
+    }
+    let Some(first) = word.chars().next() else {
+        return false;
+    };
+    let kind = script(first);
+    if kind == 0
+        || suggestion.is_empty()
+        || word.chars().any(|c| script(c) != kind)
+        || suggestion.chars().any(|c| script(c) != kind)
+    {
+        return false;
+    }
+    // Preserve acronyms and identifiers; no speculative correction of them.
+    if word.chars().count() > 1 && word.chars().all(char::is_uppercase) {
+        return false;
+    }
+    let a: Vec<char> = word.to_lowercase().chars().collect();
+    let b: Vec<char> = suggestion.to_lowercase().chars().collect();
+    if a.len() < 3 || a.len() > 64 || b.len() > 64 {
+        return false;
+    }
+    let limit = if a.len() <= 5 { 1 } else { 2 };
+    if a.len().abs_diff(b.len()) > limit {
+        return false;
+    }
+    // Optimal-string-alignment edit distance, allowing adjacent transpositions.
+    let mut d = vec![vec![0usize; b.len() + 1]; a.len() + 1];
+    for (i, row) in d.iter_mut().enumerate() {
+        row[0] = i;
+    }
+    for j in 0..=b.len() {
+        d[0][j] = j;
+    }
+    for i in 1..=a.len() {
+        for j in 1..=b.len() {
+            d[i][j] = (d[i - 1][j] + 1)
+                .min(d[i][j - 1] + 1)
+                .min(d[i - 1][j - 1] + usize::from(a[i - 1] != b[j - 1]));
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                d[i][j] = d[i][j].min(d[i - 2][j - 2] + 1);
+            }
+        }
+    }
+    d[a.len()][b.len()] <= limit
+}
+/// Punctuation is a projection of the supplied text, not a generator.
+pub fn punctuation_preserves_words(source: &str, result: &str) -> bool {
+    let words = |s: &str| {
+        word_spans(s)
+            .into_iter()
+            .map(|(a, b)| s[a..b].to_lowercase())
+            .collect::<Vec<_>>()
+    };
+    words(source) == words(result)
+}
+#[derive(Clone, Copy)]
+struct RuPrediction {
+    punct: [f32; 11],
+    title: f32,
+}
+impl RuPrediction {
+    fn none() -> Self {
+        let mut punct = [0.; 11];
+        punct[10] = 1.;
+        Self { punct, title: 0. }
+    }
+    fn from_logits(scores: &[f32]) -> Self {
+        if scores.len() != 33 || scores.iter().any(|s| !s.is_finite()) {
+            return Self::none();
+        }
+        let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let mut p = Self {
+            punct: [0.; 11],
+            title: 0.,
+        };
+        let z = scores.iter().map(|x| (x - max).exp()).sum::<f32>();
+        for (i, x) in scores.iter().enumerate() {
+            let v = (*x - max).exp() / z;
+            p.punct[i / 3] += v;
+            if i % 3 == 0 {
+                p.title += v;
+            }
+        }
+        p
+    }
+    fn best(self) -> (usize, f32) {
+        self.punct
+            .into_iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .unwrap_or((10, 1.))
+    }
+}
+fn introductory_ru(word: &str) -> bool {
+    matches!(
+        word.to_lowercase().as_str(),
+        "может"
+            | "возможно"
+            | "наверное"
+            | "вероятно"
+            | "пожалуй"
+            | "кажется"
+            | "кстати"
+            | "похоже"
+    )
+}
+fn question_cue_ru(word: &str) -> bool {
+    matches!(
+        word.to_lowercase().as_str(),
+        "как"
+            | "кто"
+            | "что"
+            | "где"
+            | "когда"
+            | "куда"
+            | "откуда"
+            | "сколько"
+            | "зачем"
+            | "почему"
+            | "ли"
+            | "разве"
+            | "неужели"
+            | "какой"
+            | "какая"
+            | "какое"
+            | "какие"
+            | "чей"
+            | "чья"
+            | "чьё"
+            | "чьи"
+    )
+}
+/// Avoid uncertain changes of intonation. The model's joint logits are
+/// marginalized over case, rather than treating a single joint class as truth.
+fn conservative_ru_punctuation(
+    p: RuPrediction,
+    last: bool,
+    question_cue: bool,
+    following_intro: bool,
+) -> usize {
+    let (best, score) = p.best();
+    if last {
+        if question_cue && p.punct[2] >= 0.24 && p.punct[2] >= score * 0.70 {
+            return 2;
+        }
+        // An ambiguous final intonation is better left unmarked than guessed.
+        if matches!(best, 2 | 4 | 8) && score < 0.50 && !question_cue {
+            return 10;
+        }
+        if matches!(best, 2 | 4 | 8) && score < 0.65 && p.punct[0] >= 0.18 {
+            return 0;
+        }
+        return best;
+    }
+    if following_intro
+        && !question_cue
+        && matches!(best, 0 | 2 | 3 | 4 | 8 | 9)
+        && score < 0.72
+        && p.punct[1] >= 0.15
+    {
+        return 1;
+    }
+    if matches!(best, 0 | 2 | 3 | 4 | 8 | 9) && score < 0.58 {
+        if question_cue && best == 2 && score >= 0.35 {
+            return 2;
+        }
+        if p.punct[1] >= 0.18 && p.punct[10] < 0.45 {
+            return 1;
+        }
+        if p.punct[10] >= 0.13 {
+            return 10;
+        }
+    }
+    best
+}
+fn has_sentence_boundary(after: &str) -> bool {
+    after.chars().any(|c| matches!(c, '.' | '?' | '!' | '…'))
+        && after.chars().any(char::is_whitespace)
+}
+
 fn word_spans(text: &str) -> Vec<(usize, usize)> {
     let mut spans = Vec::new();
     let mut start = None;
@@ -248,6 +458,52 @@ mod tests {
         assert_eq!(restore_case("ёж", 0), "Ёж");
     }
     #[test]
+    fn spelling_replacements_are_local_and_same_script() {
+        assert!(safe_spelling_suggestion("прикльная", "прикольная"));
+        assert!(safe_spelling_suggestion("recieved", "received"));
+        assert!(safe_spelling_suggestion("сообшение", "сообщение"));
+        assert!(!safe_spelling_suggestion("понадобится", "надо"));
+        assert!(!safe_spelling_suggestion("текст", "другой текст"));
+        assert!(!safe_spelling_suggestion("NASA", "Nasa"));
+        assert!(!safe_spelling_suggestion("text", "текст"));
+        assert!(!safe_spelling_suggestion("word", "word!"));
+    }
+    #[test]
+    fn punctuation_cannot_change_word_sequence() {
+        assert!(punctuation_preserves_words(
+            "привет как дела",
+            "Привет, как дела?"
+        ));
+        assert!(punctuation_preserves_words(
+            "Hello how are you",
+            "Hello, how are you?"
+        ));
+        assert!(!punctuation_preserves_words(
+            "она может помочь",
+            "Она поможет."
+        ));
+        assert!(!punctuation_preserves_words("one two", "one too"));
+        assert!(!punctuation_preserves_words("два слова", "дваслова"));
+    }
+    #[test]
+    fn uncertain_boundary_prefers_comma_before_introductory_marker() {
+        let p = RuPrediction {
+            punct: [0.08, 0.28, 0.36, 0.17, 0.03, 0., 0., 0., 0.02, 0.01, 0.05],
+            title: 0.,
+        };
+        assert_eq!(conservative_ru_punctuation(p, false, false, true), 1);
+        assert_eq!(conservative_ru_punctuation(p, true, true, false), 2);
+        let ambiguous = RuPrediction {
+            punct: [0.29, 0.01, 0.28, 0.01, 0.39, 0., 0., 0., 0.01, 0., 0.01],
+            title: 0.,
+        };
+        assert_eq!(
+            conservative_ru_punctuation(ambiguous, true, false, false),
+            10
+        );
+    }
+
+    #[test]
     fn model_local() {
         let Ok(dir) = std::env::var("PROOFLET_PUNCT_MODEL") else {
             return;
@@ -255,7 +511,21 @@ mod tests {
         let mut p = Punctuator::load(Path::new(&dir)).unwrap();
         let out = p.restore("привет как дела").unwrap();
         eprintln!("{out}");
-        assert!(out.contains('!') || out.contains('?') || out.contains('.') || out.contains(','));
+        assert_eq!(out, "Привет, как дела?");
+        for (src, expected) in [
+            (
+                "я сделал приложение возможно тебе пригодится",
+                "Я сделал приложение, возможно, тебе пригодится.",
+            ),
+            (
+                "сегодня я работаю над проектом потом пойду домой",
+                "Сегодня я работаю над проектом, потом пойду домой.",
+            ),
+        ] {
+            let actual = p.restore(src).unwrap();
+            assert_eq!(actual, expected);
+            assert!(punctuation_preserves_words(src, &actual));
+        }
         assert_eq!(
             p.restore("https://example.com/a\n").unwrap(),
             "https://example.com/a\n"
