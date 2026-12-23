@@ -28,10 +28,12 @@ installer rejects changes instead of silently adopting new models.
 
 ## Distribution
 
-The initial source repository should contain no downloaded model weights, runtime DLLs,
+The source repository contains no downloaded model weights, runtime DLLs,
 or builds. The explicit setup script retrieves assets directly from the upstream sources.
 Keep all embedded or copied icon licenses with the source distribution. For ONNX Runtime,
 the official ZIP contains both LICENSE and ThirdPartyNotices.txt; setup retains them.
+
+The public Windows setup downloads the three RUPunct model files from a pinned original-source Hugging Face revision and validates SHA-256; it does not redistribute those files. Other model and runtime payloads retain the relevant upstream notices. The setup includes the complete collected Windows dependency notice inventory, exact MPL source archives, and corresponding application source. SeaHash 4.1.0 declares MIT in the official published crate metadata; its original source archive and author metadata are retained, but a separate copyright line was not recoverable. This is disclosed, not substituted with invented attribution.
 
 Before distributing a compiled portable ZIP: review the complete resolved Windows dependency
 graph, preserve required license texts and attribution, provide MPL-covered source availability

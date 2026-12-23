@@ -3,7 +3,8 @@ param(
     [Parameter(Mandatory)][string]$InnoCompiler,
     [Parameter(Mandatory)][string]$VCRedistDir,
     [string]$LegalDir,
-    [switch]$SkipBuild
+    [switch]$SkipBuild,
+    [switch]$Public
 )
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Split-Path -Parent $PSScriptRoot)).Path
@@ -19,6 +20,7 @@ if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'Pyrsys
 }
 
 $dist = Join-Path $root 'dist'
+if ($Public) { $dist = Join-Path $dist 'public' }
 New-Item -ItemType Directory -Force -Path $dist | Out-Null
 $payload = Join-Path $dist ("payload-{0}-{1}" -f $version, [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $payload | Out-Null
@@ -50,7 +52,18 @@ function Copy-VerifiedAsset($entry, [string]$relative) {
 }
 Copy-ExactFile (Join-Path $env:CARGO_TARGET_DIR 'release/prooflet.exe') 'CommaDock.exe'
 $lock = Get-Content -LiteralPath (Join-Path $root 'scripts/assets.lock.json') -Raw | ConvertFrom-Json
-foreach ($entry in $lock.models) { Copy-VerifiedAsset $entry $entry.path }
+$downloadedManifest = @()
+$issText = [IO.File]::ReadAllText((Join-Path $root 'installer/CommaDock.iss'))
+foreach ($entry in $lock.models) {
+    if ($Public -and $entry.path.StartsWith('models/rupunct/')) {
+        if ($entry.url -notmatch '^https://huggingface\.co/ekhodzitsky/rupunct-small-onnx/resolve/[0-9a-f]{40}/[^/]+$' -or
+            $entry.sha256 -notmatch '^[a-f0-9]{64}$' -or
+            !$issText.Contains('Source: "' + $entry.url + '"') -or
+            !$issText.Contains('Hash: "' + $entry.sha256 + '"') -or
+            !$issText.Contains('ExternalSize: ' + $entry.size + ';')) { throw 'Public download specification does not match pinned asset manifest' }
+        $downloadedManifest += ("{0}  {1}" -f $entry.sha256, $entry.path)
+    } else { Copy-VerifiedAsset $entry $entry.path }
+}
 foreach ($entry in $lock.runtime.files) {
     $leaf = Split-Path -Leaf $entry.path
     if ($leaf.EndsWith('.dll')) { Copy-VerifiedAsset $entry $leaf }
@@ -65,6 +78,7 @@ foreach ($name in 'msvcp140.dll','msvcp140_1.dll','vcruntime140.dll','vcruntime1
 Copy-ExactFile (Join-Path $root 'LICENSE') 'LICENSE'
 Copy-ExactFile (Join-Path $root 'README.md') 'README.md'
 Copy-ExactFile (Join-Path $root 'installer/GETTING_STARTED.txt') 'START_HERE.txt'
+if ($Public) { Copy-ExactFile (Join-Path $root 'installer/PUBLIC_INSTALL_NOTE.txt') 'INSTALL_DOWNLOAD_NOTE.txt' }
 Copy-ExactFile (Join-Path $root 'scripts/assets.lock.json') 'notices/assets.lock.json'
 Copy-ExactFile (Join-Path (Split-Path -Parent $compiler) 'license.txt') 'notices/InnoSetup-LICENSE.txt'
 Copy-ExactFile (Join-Path $root 'installer/REDISTRIBUTABLES.md') 'notices/REDISTRIBUTABLES.md'
@@ -85,10 +99,14 @@ if ($LASTEXITCODE -ne 0) { throw 'Source archive failed' }
 $manifest = @(Get-ChildItem -LiteralPath $payload -Recurse -File | Sort-Object FullName | ForEach-Object {
     "{0}  {1}" -f (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant(), $_.FullName.Substring($payload.Length+1).Replace('\','/')
 })
+$manifest += $downloadedManifest
 [IO.File]::WriteAllLines((Join-Path $payload 'SHA256SUMS.txt'), [string[]]$manifest, [Text.UTF8Encoding]::new($false))
 $setup = Join-Path $dist ("CommaDock-Setup-{0}-x64.exe" -f $version)
 if (Test-Path -LiteralPath $setup) { throw "Installer already exists: $setup. Archive it before rebuilding." }
-& $compiler "/DPayloadDir=$payload" "/DOutputDir=$dist" "/DAppVersion=$version" (Join-Path $root 'installer/CommaDock.iss')
+$args = @("/DPayloadDir=$payload", "/DOutputDir=$dist", "/DAppVersion=$version")
+if ($Public) { $args += '/DPublicBuild=1' }
+$args += (Join-Path $root 'installer/CommaDock.iss')
+& $compiler @args
 if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $setup)) { throw 'Installer compilation failed' }
 $hash = (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash.ToLowerInvariant()
 [IO.File]::WriteAllText("$setup.sha256", "$hash  $(Split-Path -Leaf $setup)`n", [Text.UTF8Encoding]::new($false))

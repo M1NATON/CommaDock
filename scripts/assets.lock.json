@@ -5,19 +5,19 @@
       "path": "models/rupunct/config.json",
       "size": 2527,
       "sha256": "6924a8cf41ec2bd3a3aa73a387ae0ccd0aed253ec7cac4d2f53c7d27440891eb",
-      "url": "https://huggingface.co/ekhodzitsky/rupunct-small-onnx/resolve/main/config.json"
+      "url": "https://huggingface.co/ekhodzitsky/rupunct-small-onnx/resolve/c4a35be7e4a413cdfb08427db75b621b571569c9/config.json"
     },
     {
       "path": "models/rupunct/rupunct_small_int8.onnx",
       "size": 29259673,
       "sha256": "b105da023474d98aa13ba18953ae67b04b17bd0595034bc06030c17536893933",
-      "url": "https://huggingface.co/ekhodzitsky/rupunct-small-onnx/resolve/main/rupunct_small_int8.onnx"
+      "url": "https://huggingface.co/ekhodzitsky/rupunct-small-onnx/resolve/c4a35be7e4a413cdfb08427db75b621b571569c9/rupunct_small_int8.onnx"
     },
     {
       "path": "models/rupunct/tokenizer.json",
       "size": 2413439,
       "sha256": "7ca617388c2092a3a84272025c52bbf3c6db0aee225c0351186295c0b5d3ddc6",
-      "url": "https://huggingface.co/ekhodzitsky/rupunct-small-onnx/resolve/main/tokenizer.json"
+      "url": "https://huggingface.co/ekhodzitsky/rupunct-small-onnx/resolve/c4a35be7e4a413cdfb08427db75b621b571569c9/tokenizer.json"
     },
     {
       "path": "models/enpunct/model.int8.onnx",

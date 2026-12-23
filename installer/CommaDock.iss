@@ -32,6 +32,9 @@ Compression=lzma2/fast
 SolidCompression=yes
 CompressionThreads=1
 WizardStyle=modern
+#ifdef PublicBuild
+InfoBeforeFile=PUBLIC_INSTALL_NOTE.txt
+#endif
 AppMutex=Local\CommaDock.Instance.v1
 CloseApplications=no
 RestartApplications=no
@@ -50,6 +53,11 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 
 [Files]
 Source: "{#PayloadDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+#ifdef PublicBuild
+Source: "https://huggingface.co/ekhodzitsky/rupunct-small-onnx/resolve/c4a35be7e4a413cdfb08427db75b621b571569c9/config.json"; DestDir: "{app}\models\rupunct"; DestName: "config.json"; Hash: "6924a8cf41ec2bd3a3aa73a387ae0ccd0aed253ec7cac4d2f53c7d27440891eb"; ExternalSize: 2527; Flags: external download ignoreversion
+Source: "https://huggingface.co/ekhodzitsky/rupunct-small-onnx/resolve/c4a35be7e4a413cdfb08427db75b621b571569c9/rupunct_small_int8.onnx"; DestDir: "{app}\models\rupunct"; DestName: "rupunct_small_int8.onnx"; Hash: "b105da023474d98aa13ba18953ae67b04b17bd0595034bc06030c17536893933"; ExternalSize: 29259673; Flags: external download ignoreversion
+Source: "https://huggingface.co/ekhodzitsky/rupunct-small-onnx/resolve/c4a35be7e4a413cdfb08427db75b621b571569c9/tokenizer.json"; DestDir: "{app}\models\rupunct"; DestName: "tokenizer.json"; Hash: "7ca617388c2092a3a84272025c52bbf3c6db0aee225c0351186295c0b5d3ddc6"; ExternalSize: 2413439; Flags: external download ignoreversion
+#endif
 
 [Icons]
 Name: "{group}\CommaDock"; Filename: "{app}\CommaDock.exe"; Parameters: "--settings"; WorkingDir: "{app}"

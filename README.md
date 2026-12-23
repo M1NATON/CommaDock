@@ -35,6 +35,16 @@ rich-text markup. No automatic message submission is performed.
 
 Start CommaDock; it lives in the Windows notification area. Right-click the tray icon for Settings or Exit. Select text, press the configured shortcut (Alt+Q by default), and select Correct, Punctuation or Translate. In Settings you can choose System, Light or Dark appearance, automatic or fixed translation target, and direct replacement or clipboard-only mode. Shortcut changes apply after restarting the app. A second launch opens the existing settings instead of starting another instance.
 
+## Download for Windows
+
+**[Get CommaDock 0.1.0 — Windows x64 setup](https://github.com/M1NATON/CommaDock/releases/tag/v0.1.0)**
+
+Choose `CommaDock-Setup-0.1.0-x64.exe`. The per-user installer needs internet once to download about 32 MB of Russian punctuation model files directly from a pinned Hugging Face revision, with SHA-256 verification. After installation, spelling, punctuation and translation work offline. No administrator rights, account, API key, Python or Rust are needed to run it. An unsigned installer may display a Windows SmartScreen prompt; the release includes a SHA-256 checksum. Do not disable your device's protections.
+
+Windows 10 version 2004 (build 19041) or later, or Windows 11, x64 only. Exit CommaDock from its tray menu before installing an update. Settings are retained on uninstall.
+
+**Русский:** скачайте установщик из Releases, выберите папку и дождитесь загрузки русской модели. После установки интернет не требуется. Для исправления орфографии нужны словари RU/EN в Windows. Выделите текст, нажмите Alt+Q.
+
 ## Build from source
 
 Requirements: Windows 10 (build 19041 or newer) or Windows 11 x64, Rust MSVC
@@ -88,7 +98,7 @@ No selected text is sent to model providers during processing. Direct replacemen
 Windows UI Automation and temporarily places the result in the clipboard; applications
 with clipboard monitoring may observe it. One-time setup contacts model and runtime
 download hosts. See [Third-party notices](docs/THIRD_PARTY.md) and
-[release checklist](docs/RELEASE.md). The initial public release should be source-only;
+[release checklist](docs/RELEASE.md). The binary installer includes third-party notices and corresponding source archives;
 third-party assets retain their upstream licenses.
 
 ---

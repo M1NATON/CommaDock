@@ -1,0 +1,5 @@
+CommaDock: first-time installation / Первичная установка
+
+An internet connection is required during this installation. The setup program downloads about 32 MB of Russian punctuation model files directly from the pinned upstream RUPunct INT8 repository on Hugging Face and verifies each file against a SHA-256 digest. If any file cannot be verified, installation cannot complete with that file. No account or API key is required. After installation, all processing is local and works offline.
+
+Для этой установки требуется интернет. Установщик скачивает около 32 МБ файлов русской пунктуационной модели RUPunct INT8 непосредственно из закреплённой ревизии исходного репозитория на Hugging Face и проверяет SHA-256 каждого файла. Если файл не прошёл проверку, его установка не завершится. Аккаунт и API-ключ не нужны. После установки вся обработка осуществляется локально, без интернета.
