@@ -1,0 +1,35 @@
+CommaDock 0.1.0 — offline writing toolbar
+
+1. Start CommaDock. It lives in your Windows notification area.
+2. Select editable text and press Alt+Q.
+3. Choose Correct / Punctuation / Translate.
+4. Open Settings from the tray to change the shortcut, theme,
+   language or replacement/copy mode. Hotkey changes apply after restart.
+5. Exit via the tray. Uninstall through Windows Apps & features.
+
+Windows 10 (19041+) or Windows 11, x64 only. No account or API key,
+and no internet is required to correct or translate text. Russian and
+English spelling dictionaries must be installed in Windows. Not every
+application exposes a supported selection via UI Automation.
+When safety checks fail, automatic replacement is refused.
+
+The installer contains local models, the official ONNX Runtime,
+app-local Microsoft Visual C++ libraries and license notices.
+The application source is MIT. Other components retain their licenses.
+
+---
+
+CommaDock — локальная панель исправления и перевода.
+
+1. Запусти приложение; значок появится в системном трее.
+2. Выдели текст и нажми Alt+Q.
+3. Выбери «Исправить», «Знаки» или «Перевести».
+4. Настройки доступны через значок в трее. Смена горячей клавиши
+   применяется после перезапуска.
+5. Выход — через трей, удаление — через «Установленные приложения».
+
+Интернет, аккаунт, Python и API-ключи не нужны. Для орфографии нужны
+установленные русские и английские словари Windows.
+Некоторые программы не поддерживают замену выделения через UI Automation.
+
+https://github.com/M1NATON/CommaDock

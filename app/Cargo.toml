@@ -16,8 +16,8 @@ debug=0
 incremental=false
 [profile.release]
 strip=true
-lto="thin"
-codegen-units=8
+lto=false
+codegen-units=16
 
 [target.'cfg(windows)'.build-dependencies]
 embed-resource = "=3.0.12"

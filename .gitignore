@@ -33,3 +33,6 @@ config.local.*
 settings.local.*
 .venv/
 .assets-*/
+
+# Generated binary distribution notice inventory
+/docs/binary-release/

@@ -125,15 +125,7 @@ impl Strip {
             "CommaDock"
         });
         preferences::apply(*cx.global::<Preferences>(), window, cx);
-        let models = std::env::var_os("PROOFLET_MODELS")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                std::env::current_exe()
-                    .unwrap_or_default()
-                    .parent()
-                    .unwrap_or(std::path::Path::new("."))
-                    .join("models")
-            });
+        let models = models_dir();
         let (tx, rx) = async_channel::bounded(2);
         if preview {
             drop(tx)
@@ -552,11 +544,19 @@ fn main() {
         .detach_and_log_err(cx);
     });
 }
+fn models_dir() -> PathBuf {
+    std::env::var_os("PROOFLET_MODELS")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            std::env::current_exe()
+                .unwrap_or_default()
+                .parent()
+                .unwrap_or(std::path::Path::new("."))
+                .join("models")
+        })
+}
 fn self_test() -> anyhow::Result<()> {
-    let models = PathBuf::from(
-        std::env::var_os("PROOFLET_MODELS")
-            .ok_or_else(|| anyhow::anyhow!("Specify PROOFLET_MODELS"))?,
-    );
+    let models = models_dir();
     let p = Punctuator::load(&models.join("rupunct"))?.restore("привет как дела")?;
     anyhow::ensure!(
         p.starts_with("Привет, как дела") && p.ends_with(['?', '!', '.']),
