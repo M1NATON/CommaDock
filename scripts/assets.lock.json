@@ -1,0 +1,136 @@
+{
+  "schema": 1,
+  "models": [
+    {
+      "path": "models/rupunct/config.json",
+      "size": 2527,
+      "sha256": "6924a8cf41ec2bd3a3aa73a387ae0ccd0aed253ec7cac4d2f53c7d27440891eb",
+      "url": "https://huggingface.co/ekhodzitsky/rupunct-small-onnx/resolve/main/config.json"
+    },
+    {
+      "path": "models/rupunct/rupunct_small_int8.onnx",
+      "size": 29259673,
+      "sha256": "b105da023474d98aa13ba18953ae67b04b17bd0595034bc06030c17536893933",
+      "url": "https://huggingface.co/ekhodzitsky/rupunct-small-onnx/resolve/main/rupunct_small_int8.onnx"
+    },
+    {
+      "path": "models/rupunct/tokenizer.json",
+      "size": 2413439,
+      "sha256": "7ca617388c2092a3a84272025c52bbf3c6db0aee225c0351186295c0b5d3ddc6",
+      "url": "https://huggingface.co/ekhodzitsky/rupunct-small-onnx/resolve/main/tokenizer.json"
+    },
+    {
+      "path": "models/enpunct/model.int8.onnx",
+      "size": 7490500,
+      "sha256": "9d611f445fe4a46186080fe161be6059d87d72eb88d3a8cb00c1a06e83a6067e",
+      "url": "https://huggingface.co/akm9191/sherpa-onnx-online-punct-en-int8/resolve/main/model.int8.onnx"
+    },
+    {
+      "path": "models/enpunct/bpe.vocab",
+      "size": 149430,
+      "sha256": "e118b7ad88c54db562517df49e1cffd4836d166c34fb190fd311d7f34eb238f5",
+      "url": "https://huggingface.co/akm9191/sherpa-onnx-online-punct-en-int8/resolve/main/bpe.vocab"
+    },
+    {
+      "path": "models/enpunct/LICENSE",
+      "size": 11358,
+      "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+      "url": "https://huggingface.co/akm9191/sherpa-onnx-online-punct-en-int8/resolve/main/LICENSE"
+    },
+    {
+      "path": "models/translation/ru-en/src.spm",
+      "sha256": "de8af5f87e231ee4016cec4bb482e6b584cb1ca34dcb624fc7b8398f25bb35df",
+      "compression": {
+        "format": "zstd",
+        "size": 366313,
+        "sha256": "db7d5931908ba7597ec12fcbab9109c5e254c582b1fe515e7d76ab2cd36388c6"
+      },
+      "url": "https://firefox-settings-attachments.cdn.mozilla.net/main-workspace/translations-models-v2/20260901210122--ae25ce40-fafe-4007-b46e-a6102be02380--869477ea-0384-4cda-be95-823dfc66f128.zst",
+      "size": 952371,
+      "source": {
+        "id": "ae25ce40-fafe-4007-b46e-a6102be02380",
+        "version": "3.1",
+        "architecture": "base-memory"
+      }
+    },
+    {
+      "path": "models/translation/ru-en/model.bin",
+      "sha256": "aa0efa194b3dbd2da129ba0b8db8ef139126cb0914e57072f62061294746f1e2",
+      "compression": {
+        "format": "zstd",
+        "size": 22222762,
+        "sha256": "7ea801682242498cb1ab3fcd7c17ed78d27849608cb9277781d27fe963b0c8bc"
+      },
+      "url": "https://firefox-settings-attachments.cdn.mozilla.net/main-workspace/translations-models-v2/20260901210120--f62bc4c8-4ab7-4393-ba90-c6424e407eed--df7c8cfe-6ab9-457c-940a-d4436ed73b9f.zst",
+      "size": 31561787,
+      "source": {
+        "id": "f62bc4c8-4ab7-4393-ba90-c6424e407eed",
+        "version": "3.1",
+        "architecture": "base-memory"
+      }
+    },
+    {
+      "path": "models/translation/en-ru/src.spm",
+      "sha256": "56ee63e14e8cb926c394242adc3ed7cc602644c3d33058cff2ce2959d52a6258",
+      "compression": {
+        "format": "zstd",
+        "size": 345737,
+        "sha256": "088a38d8b5faf6315b284e3088714f70a8c79438496b15826b6c62496503c447"
+      },
+      "url": "https://firefox-settings-attachments.cdn.mozilla.net/main-workspace/translations-models-v2/e88102cf-1664-482e-a1f2-a5e1390e2584.zst",
+      "size": 904455,
+      "source": {
+        "id": "1e03ec86-69cf-48bd-8013-28079d7c893e",
+        "version": "3.1",
+        "architecture": "base-memory"
+      }
+    },
+    {
+      "path": "models/translation/en-ru/model.bin",
+      "sha256": "184cb5cda528eeefc0f75f5d0035d787b71d74af135e3c5608d01ae02ecfb920",
+      "compression": {
+        "format": "zstd",
+        "size": 21044601,
+        "sha256": "a55b2af86653d6e5f4501c674f3806535734f93540e83db19bffdafe456d0887"
+      },
+      "url": "https://firefox-settings-attachments.cdn.mozilla.net/main-workspace/translations-models-v2/bcb1b4a7-3a6a-4974-86f6-76f39b1adf28.zst",
+      "size": 31561787,
+      "source": {
+        "id": "99df8892-481f-4dae-8908-7700d17302cb",
+        "version": "3.1",
+        "architecture": "base-memory"
+      }
+    }
+  ],
+  "runtime": {
+    "url": "https://github.com/microsoft/onnxruntime/releases/download/v1.22.0/onnxruntime-win-x64-1.22.0.zip",
+    "size": 72368545,
+    "sha256": "174c616efc0271194488642a72f1a514e01487da4dfe84c49296d66e40ebe0da",
+    "files": [
+      {
+        "path": "runtime/onnxruntime.dll",
+        "size": 12418080,
+        "sha256": "579b636403983254346a5c1d80bd28f1519cd1e284cd204f8d4ff41f8d711559",
+        "member": "onnxruntime-win-x64-1.22.0/lib/onnxruntime.dll"
+      },
+      {
+        "path": "runtime/onnxruntime_providers_shared.dll",
+        "size": 22064,
+        "sha256": "ba00ea1ef846c9b909c7854bc56c51051a20f9773b3e1153dda118d4b85d0b93",
+        "member": "onnxruntime-win-x64-1.22.0/lib/onnxruntime_providers_shared.dll"
+      },
+      {
+        "path": "runtime/LICENSE",
+        "size": 1094,
+        "sha256": "c250d6278f0b47a6439fb7592b08b58a55eb9f535aa49a1db63211c3f982b674",
+        "member": "onnxruntime-win-x64-1.22.0/LICENSE"
+      },
+      {
+        "path": "runtime/ThirdPartyNotices.txt",
+        "size": 333022,
+        "sha256": "e00f828e0a33de591a355ae6606d2625f5758da7d2c844db7821c9dd3e3647b6",
+        "member": "onnxruntime-win-x64-1.22.0/ThirdPartyNotices.txt"
+      }
+    ]
+  }
+}

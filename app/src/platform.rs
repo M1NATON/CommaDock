@@ -1,0 +1,654 @@
+//! Native Windows access is explicit and limited to the hotkey target.
+#[cfg(not(windows))]
+use anyhow::{Result, bail};
+#[cfg(windows)]
+mod win {
+    use anyhow::{Context, Result, ensure};
+    use windows::{
+        Win32::{
+            Foundation::{HWND, POINT, RECT, S_OK},
+            Globalization::{
+                CORRECTIVE_ACTION_GET_SUGGESTIONS, CORRECTIVE_ACTION_REPLACE, ISpellCheckerFactory,
+                SpellCheckerFactory,
+            },
+            Graphics::Gdi::{
+                GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+            },
+            System::{
+                Com::{
+                    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+                    CoTaskMemFree, CoUninitialize, SAFEARRAY,
+                },
+                DataExchange::GetClipboardSequenceNumber,
+                Ole::{
+                    SafeArrayAccessData, SafeArrayDestroy, SafeArrayGetLBound, SafeArrayGetUBound,
+                    SafeArrayUnaccessData,
+                },
+                Variant::{VT_BOOL, VariantClear},
+            },
+            UI::{
+                Accessibility::{
+                    CUIAutomation, IUIAutomation, IUIAutomationTextPattern,
+                    IUIAutomationValuePattern, UIA_IsReadOnlyAttributeId, UIA_TextPatternId,
+                    UIA_ValuePatternId,
+                },
+                Input::KeyboardAndMouse::{
+                    GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS,
+                    KEYBDINPUT, KEYEVENTF_KEYUP, MOD_ALT, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey,
+                    SendInput, UnregisterHotKey, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+                    VK_V,
+                },
+                WindowsAndMessaging::{
+                    GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowRect,
+                    GetWindowThreadProcessId, IsIconic, MSG, SW_HIDE, SW_SHOW, SWP_NOACTIVATE,
+                    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow, SetWindowPos,
+                    ShowWindow, WM_HOTKEY,
+                },
+            },
+        },
+        core::{PCWSTR, PWSTR},
+    };
+    struct Com;
+    impl Com {
+        fn init() -> Result<Self> {
+            unsafe {
+                CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
+            }
+            Ok(Self)
+        }
+    }
+    impl Drop for Com {
+        fn drop(&mut self) {
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain([0]).collect()
+    }
+    pub fn spelling(text: &str) -> Result<String> {
+        ensure!(
+            text.len() <= prooflet_core::MAX_INPUT && !text.contains('\0'),
+            "Недопустимый размер текста"
+        );
+        let _com = Com::init()?;
+        let lang = match prooflet_core::Direction::from_text(text) {
+            prooflet_core::Direction::RuEn => "ru-RU",
+            _ => "en-US",
+        };
+        unsafe {
+            let factory: ISpellCheckerFactory =
+                CoCreateInstance(&SpellCheckerFactory, None, CLSCTX_INPROC_SERVER)?;
+            let tag = wide(lang);
+            let checker = factory
+                .CreateSpellChecker(PCWSTR(tag.as_ptr()))
+                .context("Словарь Windows не установлен")?;
+            let chars = wide(text);
+            let errors = checker.Check(PCWSTR(chars.as_ptr()))?;
+            let mut edits = Vec::new();
+            // Offsets reported by Windows are UTF-16 code units, not UTF-8 bytes.
+            loop {
+                let mut e = None;
+                if errors.Next(&mut e) != S_OK {
+                    break;
+                }
+                let Some(e) = e else {
+                    break;
+                };
+                let a = e.StartIndex()? as usize;
+                let b = a.saturating_add(e.Length()? as usize);
+                if a >= b || b >= chars.len() {
+                    continue;
+                }
+                let word = String::from_utf16(&chars[a..b])?;
+                if word.chars().any(|c| !c.is_alphabetic()) {
+                    continue;
+                }
+                let action = e.CorrectiveAction()?;
+                let mut ptr = PWSTR::null();
+                if action == CORRECTIVE_ACTION_REPLACE {
+                    ptr = e.Replacement()?;
+                } else if action == CORRECTIVE_ACTION_GET_SUGGESTIONS {
+                    let w = wide(&word);
+                    let list = checker.Suggest(PCWSTR(w.as_ptr()))?;
+                    let mut fetched = 0;
+                    let mut values = [PWSTR::null()];
+                    if list.Next(&mut values, Some(&mut fetched)) == S_OK && fetched == 1 {
+                        ptr = values[0];
+                    }
+                }
+                if !ptr.is_null() {
+                    let answer = ptr.to_string();
+                    CoTaskMemFree(Some(ptr.0.cast()));
+                    let answer = answer?;
+                    if !answer.is_empty() && answer != word {
+                        edits.push((a, b, answer.encode_utf16().collect::<Vec<_>>()));
+                    }
+                }
+            }
+            edits.sort_by_key(|e| e.0);
+            let mut last = 0;
+            for (a, b, _) in &edits {
+                ensure!(*a >= last, "Пересекающиеся исправления");
+                last = *b;
+            }
+            let mut output = chars[..chars.len() - 1].to_vec();
+            for (a, b, t) in edits.into_iter().rev() {
+                output.splice(a..b, t);
+            }
+            Ok(String::from_utf16(&output)?)
+        }
+    }
+    #[derive(Clone, Debug)]
+    pub(crate) struct Anchor {
+        x: i32,
+        bottom: i32,
+        top: i32,
+    }
+    #[derive(Clone)]
+    pub(crate) struct Capture {
+        text: String,
+        anchor: Anchor,
+        hwnd: isize,
+        pid: i32,
+        field_id: Vec<i32>,
+        editable: bool,
+    }
+    impl Capture {
+        pub(crate) fn text(&self) -> &str {
+            &self.text
+        }
+        pub(crate) fn editable(&self) -> bool {
+            self.editable
+        }
+        pub(crate) fn anchor(&self) -> &Anchor {
+            &self.anchor
+        }
+    }
+    pub(crate) fn cursor_anchor() -> Anchor {
+        unsafe {
+            let mut p = POINT::default();
+            let _ = GetCursorPos(&mut p);
+            Anchor {
+                x: p.x,
+                bottom: p.y,
+                top: p.y,
+            }
+        }
+    }
+    // UIA allocates these SAFEARRAYs; copy bounded numeric arrays before releasing them.
+    unsafe fn array<T: Copy>(raw: *mut SAFEARRAY, limit: usize) -> Result<Vec<T>> {
+        unsafe {
+            ensure!(!raw.is_null(), "Пустое выделение");
+            let answer = (|| -> Result<Vec<T>> {
+                ensure!(
+                    (*raw).cDims == 1 && (*raw).cbElements as usize == std::mem::size_of::<T>(),
+                    "Неверный тип массива UIA"
+                );
+                let lo = SafeArrayGetLBound(raw, 1)?;
+                let hi = SafeArrayGetUBound(raw, 1)?;
+                let count = hi.saturating_sub(lo).saturating_add(1) as usize;
+                ensure!(count <= limit, "Недопустимый размер выделения");
+                if count == 0 {
+                    return Ok(Vec::new());
+                }
+                let mut data = std::ptr::null_mut();
+                SafeArrayAccessData(raw, &mut data)?;
+                let v = if data.is_null() {
+                    Vec::new()
+                } else {
+                    std::slice::from_raw_parts(data.cast::<T>(), count).to_vec()
+                };
+                SafeArrayUnaccessData(raw)?;
+                Ok(v)
+            })();
+            let _ = SafeArrayDestroy(raw);
+            answer
+        }
+    }
+    unsafe fn selected() -> Result<Capture> {
+        unsafe {
+            let hwnd = GetForegroundWindow();
+            ensure!(!hwnd.0.is_null(), "Не найдено активное окно");
+            let automation: IUIAutomation =
+                CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
+            let focused = automation.GetFocusedElement()?;
+            ensure!(
+                !focused.CurrentIsPassword()?.as_bool(),
+                "Поля паролей не поддерживаются"
+            );
+            let pid = focused.CurrentProcessId()?;
+            ensure!(
+                pid != std::process::id() as i32,
+                "Выдели текст в другом приложении"
+            );
+            let mut hwnd_pid = 0;
+            GetWindowThreadProcessId(hwnd, Some(&mut hwnd_pid));
+            ensure!(
+                hwnd_pid == pid as u32,
+                "Выделение не относится к активному окну"
+            );
+            let field_id = array::<i32>(focused.GetRuntimeId()?, 128)?;
+            ensure!(!field_id.is_empty(), "Не удалось установить identity поля");
+            let pattern: IUIAutomationTextPattern = focused
+                .GetCurrentPatternAs(UIA_TextPatternId)
+                .context("Приложение не предоставляет выделение. Вставь текст вручную.")?;
+            let selection = pattern.GetSelection()?;
+            ensure!(selection.Length()? == 1, "Выдели один фрагмент");
+            let range = selection.GetElement(0)?;
+            let mut readonly_attr = None;
+            let mut readonly_value = None;
+            if let Ok(mut value) = range.GetAttributeValue(UIA_IsReadOnlyAttributeId) {
+                // An unsupported/mixed attribute returns a non-Boolean variant. Do not guess.
+                let a = &*value.Anonymous.Anonymous;
+                if a.vt == VT_BOOL {
+                    readonly_attr = Some(a.Anonymous.boolVal.0 != 0);
+                }
+                let _ = VariantClear(&mut value);
+            }
+            if let Ok(v) =
+                focused.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+            {
+                if let Ok(ro) = v.CurrentIsReadOnly() {
+                    readonly_value = Some(ro.as_bool());
+                }
+            }
+            let editable = !matches!(readonly_attr, Some(true))
+                && !matches!(readonly_value, Some(true))
+                && (matches!(readonly_attr, Some(false)) || matches!(readonly_value, Some(false)));
+            let text = range
+                .GetText(prooflet_core::MAX_INPUT as i32 + 1)?
+                .to_string();
+            ensure!(
+                !text.trim().is_empty() && text.len() <= prooflet_core::MAX_INPUT,
+                "Нет выделенного текста или фрагмент слишком большой"
+            );
+            let mut anchor = cursor_anchor();
+            if let Ok(raw) = range.GetBoundingRectangles() {
+                if let Ok(rects) = array::<f64>(raw, 4096) {
+                    for r in rects.chunks_exact(4).rev() {
+                        if r.iter().all(|n| n.is_finite() && n.abs() < 100_000.0)
+                            && r[2] > 0.0
+                            && r[3] > 0.0
+                        {
+                            anchor = Anchor {
+                                x: r[0].round() as i32,
+                                top: r[1].round() as i32,
+                                bottom: (r[1] + r[3]).round() as i32,
+                            };
+                            break;
+                        }
+                    }
+                }
+            }
+            ensure!(GetForegroundWindow() == hwnd, "Активное окно изменилось");
+            Ok(Capture {
+                text,
+                anchor,
+                hwnd: hwnd.0 as isize,
+                pid,
+                field_id,
+                editable,
+            })
+        }
+    }
+    fn own_hwnd(window: &gpui_kit::Window) -> Result<HWND> {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        let raw = HasWindowHandle::window_handle(window)
+            .map_err(|e| anyhow::anyhow!("HWND: {e:?}"))?
+            .as_raw();
+        let RawWindowHandle::Win32(raw) = raw else {
+            anyhow::bail!("Не Win32 окно")
+        };
+        let hwnd = HWND(raw.hwnd.get() as *mut std::ffi::c_void);
+        let mut pid = 0;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        }
+        ensure!(pid == std::process::id(), "Чужое окно");
+        Ok(hwnd)
+    }
+    pub(crate) fn popup_id(window: &gpui_kit::Window) -> Result<isize> {
+        Ok(own_hwnd(window)?.0 as isize)
+    }
+    fn position(work: RECT, rect: RECT, a: &Anchor) -> (i32, i32) {
+        let w = rect.right - rect.left;
+        let h = rect.bottom - rect.top;
+        let pad = 8;
+        let x =
+            a.x.clamp(work.left + pad, (work.right - w - pad).max(work.left + pad));
+        let below = a.bottom + pad;
+        let above = a.top - h - pad;
+        let y = if below + h + pad <= work.bottom {
+            below
+        } else if above >= work.top + pad {
+            above
+        } else {
+            below
+        };
+        (
+            x,
+            y.clamp(work.top + pad, (work.bottom - h - pad).max(work.top + pad)),
+        )
+    }
+    pub(crate) fn show_popup(window: &gpui_kit::Window, anchor: &Anchor) -> Result<()> {
+        unsafe {
+            let hwnd = own_hwnd(window)?;
+            let monitor = MonitorFromPoint(
+                POINT {
+                    x: anchor.x,
+                    y: anchor.bottom,
+                },
+                MONITOR_DEFAULTTONEAREST,
+            );
+            let mut info = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            ensure!(
+                GetMonitorInfoW(monitor, &mut info).as_bool(),
+                "Не определён монитор"
+            );
+            for _ in 0..2 {
+                let mut rect = RECT::default();
+                GetWindowRect(hwnd, &mut rect)?;
+                let (x, y) = position(info.rcWork, rect, anchor);
+                SetWindowPos(
+                    hwnd,
+                    None,
+                    x,
+                    y,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_SHOWWINDOW,
+                )?;
+            }
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            window.activate_window();
+            Ok(())
+        }
+    }
+    pub(crate) fn hide_popup(window: &gpui_kit::Window) {
+        if let Ok(hwnd) = own_hwnd(window) {
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+        }
+    }
+    pub(crate) fn context_matches(capture: &Capture, popup: isize) -> bool {
+        let foreground = unsafe { GetForegroundWindow() };
+        foreground.0 as isize == popup || foreground.0 as isize == capture.hwnd
+    }
+    pub(crate) fn clipboard_sequence() -> u32 {
+        unsafe { GetClipboardSequenceNumber() }
+    }
+    /// User-triggered paste only, with foreground, process, runtime-id, selected
+    /// text and clipboard sequence checked again before sending Ctrl+V.
+    pub(crate) fn replace_selection(
+        capture: &Capture,
+        clipboard_seq: u32,
+        popup: isize,
+    ) -> Result<()> {
+        let _com = Com::init()?;
+        unsafe {
+            let original = HWND(capture.hwnd as *mut std::ffi::c_void);
+            ensure!(
+                capture.editable,
+                "Выделение не подтверждено как редактируемое"
+            );
+            let foreground = GetForegroundWindow();
+            ensure!(
+                foreground == original || foreground.0 as isize == popup,
+                "Фокус перешёл в другое приложение"
+            );
+            let mut pid = 0;
+            GetWindowThreadProcessId(original, Some(&mut pid));
+            ensure!(pid == capture.pid as u32, "Исходное окно закрыто");
+            ensure!(!IsIconic(original).as_bool(), "Исходное окно свёрнуто");
+            ensure!(
+                SetForegroundWindow(original).as_bool(),
+                "Не удалось вернуть фокус"
+            );
+            ensure!(
+                GetForegroundWindow() == original,
+                "Фокус изменился; вставь Ctrl+V вручную"
+            );
+            let fresh = selected()?;
+            ensure!(
+                fresh.hwnd == capture.hwnd
+                    && fresh.pid == capture.pid
+                    && fresh.field_id == capture.field_id
+                    && fresh.text == capture.text
+                    && fresh.editable,
+                "Исходное выделение изменилось; ничего не вставлено"
+            );
+            ensure!(
+                GetClipboardSequenceNumber() == clipboard_seq,
+                "Буфер обмена изменился; ничего не вставлено"
+            );
+            for k in [VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN] {
+                ensure!(
+                    GetAsyncKeyState(k.0 as i32) >= 0,
+                    "Отпусти клавиши и повтори"
+                );
+            }
+            let key = |vk, up| INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: vk,
+                        wScan: 0,
+                        dwFlags: if up {
+                            KEYEVENTF_KEYUP
+                        } else {
+                            KEYBD_EVENT_FLAGS(0)
+                        },
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            };
+            ensure!(GetForegroundWindow() == original, "Фокус изменился");
+            let sent = SendInput(
+                &[
+                    key(VK_CONTROL, false),
+                    key(VK_V, false),
+                    key(VK_V, true),
+                    key(VK_CONTROL, true),
+                ],
+                std::mem::size_of::<INPUT>() as i32,
+            );
+            if sent != 4 && sent > 0 {
+                let _ = SendInput(
+                    &[key(VK_V, true), key(VK_CONTROL, true)],
+                    std::mem::size_of::<INPUT>() as i32,
+                );
+            }
+            ensure!(sent == 4, "Windows не приняла команду вставки");
+            Ok(())
+        }
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        fn rect(l: i32, t: i32, r: i32, b: i32) -> RECT {
+            RECT {
+                left: l,
+                top: t,
+                right: r,
+                bottom: b,
+            }
+        }
+        #[test]
+        fn popup_below_selection() {
+            assert_eq!(
+                position(
+                    rect(0, 0, 1920, 1080),
+                    rect(0, 0, 456, 348),
+                    &Anchor {
+                        x: 180,
+                        bottom: 112,
+                        top: 85
+                    }
+                ),
+                (180, 120)
+            );
+        }
+        #[test]
+        fn popup_flips_and_clamps() {
+            assert_eq!(
+                position(
+                    rect(0, 0, 1920, 1080),
+                    rect(0, 0, 456, 348),
+                    &Anchor {
+                        x: 1890,
+                        bottom: 1060,
+                        top: 1038
+                    }
+                ),
+                (1456, 682)
+            );
+        }
+        #[test]
+        fn negative_monitor() {
+            assert_eq!(
+                position(
+                    rect(-1280, 0, 0, 1000),
+                    rect(0, 0, 456, 348),
+                    &Anchor {
+                        x: -20,
+                        bottom: 100,
+                        top: 80
+                    }
+                ),
+                (-464, 108)
+            );
+        }
+    }
+    pub enum Event {
+        Capture(Result<Capture, String>),
+        Ready,
+        OpenSettings,
+        Exit,
+        Error(String),
+    }
+    pub fn hotkeys(
+        tx: async_channel::Sender<Event>,
+        test: bool,
+        shortcut: crate::preferences::Shortcut,
+    ) {
+        use crate::preferences::Shortcut;
+        use windows::Win32::UI::{
+            Input::KeyboardAndMouse::MOD_CONTROL,
+            WindowsAndMessaging::{
+                DispatchMessageW, TranslateMessage, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP,
+            },
+        };
+        std::thread::spawn(move || {
+            let _com = match Com::init() {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = tx.send_blocking(Event::Error(e.to_string()));
+                    return;
+                }
+            };
+            unsafe {
+                let shortcut = if test { Shortcut::AltShiftQ } else { shortcut };
+                let modifiers = match shortcut {
+                    Shortcut::AltQ => MOD_ALT,
+                    Shortcut::CtrlAltQ => MOD_CONTROL | MOD_ALT,
+                    Shortcut::AltShiftQ => MOD_ALT | MOD_SHIFT,
+                } | MOD_NOREPEAT;
+                let registered = match RegisterHotKey(None, 1, modifiers, b'Q' as u32) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        let _ = tx.send_blocking(Event::Error(format!(
+                            "{} занята: {e}",
+                            shortcut.label()
+                        )));
+                        false
+                    }
+                };
+                let tray = if test {
+                    None
+                } else {
+                    match crate::tray::Tray::create(shortcut) {
+                        Ok(t) => {
+                            eprintln!("CommaDock tray registered");
+                            if registered {
+                                let _ = tx.send_blocking(Event::Ready);
+                            }
+                            Some(t)
+                        }
+                        Err(e) => {
+                            let _ = tx.send_blocking(Event::Error(e.to_string()));
+                            None
+                        }
+                    }
+                };
+                let mut msg = MSG::default();
+                while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+                    match msg.message {
+                        WM_HOTKEY if msg.wParam.0 == 1 && registered => {
+                            if tx
+                                .send_blocking(Event::Capture(
+                                    selected().map_err(|e| e.to_string()),
+                                ))
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        crate::tray::CALLBACK | crate::tray::FORWARD => {
+                            if let Some(tray) = &tray {
+                                match msg.lParam.0 as u32 {
+                                    WM_LBUTTONDBLCLK | WM_LBUTTONUP => {
+                                        let _ = tx.send_blocking(Event::OpenSettings);
+                                    }
+                                    WM_RBUTTONUP => match tray.menu() {
+                                        Some(crate::tray::MenuCommand::Settings) => {
+                                            let _ = tx.send_blocking(Event::OpenSettings);
+                                        }
+                                        Some(crate::tray::MenuCommand::Exit) => break,
+                                        None => {}
+                                    },
+                                    _ => {}
+                                }
+                            }
+                        }
+                        crate::tray::OPEN_SETTINGS => {
+                            let _ = tx.send_blocking(Event::OpenSettings);
+                        }
+                        crate::tray::EXIT => break,
+                        crate::tray::RESTORE => {
+                            if let Some(t) = &tray {
+                                let _ = t.add();
+                            }
+                        }
+                        _ => {
+                            let _ = TranslateMessage(&msg);
+                            DispatchMessageW(&msg);
+                        }
+                    }
+                }
+                if registered {
+                    let _ = UnregisterHotKey(None, 1);
+                }
+                drop(tray);
+                let _ = tx.send_blocking(Event::Exit);
+            }
+        });
+    }
+}
+#[cfg(windows)]
+pub(crate) use win::{
+    Capture, Event, clipboard_sequence, context_matches, cursor_anchor, hide_popup, hotkeys,
+    popup_id, replace_selection, show_popup, spelling,
+};
+#[cfg(not(windows))]
+pub fn spelling(_: &str) -> Result<String> {
+    bail!("Словарь доступен только на Windows")
+}
+#[cfg(not(windows))]
+pub fn hotkeys(_: async_channel::Sender<Result<Capture, String>>) {}
