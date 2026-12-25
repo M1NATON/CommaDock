@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.2
+
+- Fix silent update installation and restart on Windows, including paths with spaces.
+- If updating from 0.4.0 or 0.4.1 fails, exit CommaDock from the tray and run the new installer manually.
+
 ## 0.4.1
 
 - Bundle Russian and English Hunspell dictionaries for offline spelling, including mixed-language text and missing spaces.

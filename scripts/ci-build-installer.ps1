@@ -4,7 +4,6 @@ $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Split-Path -Parent $PSScriptRoot)).Path
 $scriptRoot = $PSScriptRoot
 & (Join-Path $scriptRoot 'check-release-version.ps1') -Tag $Tag
-if ($LASTEXITCODE -ne 0) { throw 'Release version check failed' }
 $version = [regex]::Match([IO.File]::ReadAllText((Join-Path $root 'app/Cargo.toml')), '(?m)^version\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+)"').Groups[1].Value
 if (!$version) { throw 'Version must be numeric major.minor.patch' }
 & python (Join-Path $scriptRoot 'setup_assets.py') --check

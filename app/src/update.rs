@@ -588,14 +588,34 @@ pub fn open_url(_: &str) -> Result<()> {
     bail!("Обновления доступны только в Windows")
 }
 
+#[cfg(windows)]
+fn installer_command(path: &Path, dir: &Path) -> std::process::Command {
+    use std::os::windows::process::CommandExt;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    let mut command = std::process::Command::new(path);
+    // Command quotes whole arguments when needed; embedded quotes reach Inno as data.
+    let mut destination = std::ffi::OsString::from("/DIR=");
+    destination.push(dir);
+    let mut log = std::ffi::OsString::from("/LOG=");
+    log.push(dir.join("update-install.log"));
+    command
+        .args([
+            "/VERYSILENT",
+            "/SUPPRESSMSGBOXES",
+            "/NORESTART",
+            "/UPDATER=1",
+        ])
+        .arg(destination)
+        .arg(log)
+        .creation_flags(DETACHED_PROCESS);
+    command
+}
+
 /// Re-checks the installer bytes and starts the silent setup detached. The
 /// installer waits for this process's mutex, installs, and starts CommaDock
 /// again; the caller must quit so the executable is free.
 #[cfg(windows)]
 pub fn launch_installer(path: &Path, update: &Update) -> Result<()> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
     let dir = installed_dir().context("Автоустановка доступна только для установленной копии")?;
     let expected = updates_dir().join(&update.asset);
     ensure!(
@@ -610,18 +630,7 @@ pub fn launch_installer(path: &Path, update: &Update) -> Result<()> {
         sha256_file(path)? == update.sha256,
         "SHA-256 установщика изменился перед запуском"
     );
-    let log_arg = format!("/LOG=\"{}\"", dir.join("update-install.log").display());
-    let dir_arg = format!("/DIR=\"{}\"", dir.display());
-    std::process::Command::new(path)
-        .args([
-            "/VERYSILENT",
-            "/SUPPRESSMSGBOXES",
-            "/NORESTART",
-            "/UPDATER=1",
-            &dir_arg,
-            &log_arg,
-        ])
-        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+    installer_command(path, &dir)
         .spawn()
         .context("Не удалось запустить установщик")?;
     Ok(())
@@ -651,6 +660,22 @@ mod tests {
     }"#;
 
     const SUMS: &str = "8e657dbc28dea5421ac1546af22e6cb23797d3622fa5e6a5450c587e9960ca42  CommaDock-Setup-0.3.0-x64.exe\n";
+
+    #[cfg(windows)]
+    #[test]
+    fn installer_paths_are_single_arguments_without_literal_quotes() {
+        let dir = Path::new(r"C:\Мои программы\CommaDock");
+        let cmd = installer_command(Path::new("setup.exe"), dir);
+        let args: Vec<_> = cmd.get_args().collect();
+        assert!(
+            args.iter()
+                .any(|a| *a == r"/DIR=C:\Мои программы\CommaDock")
+        );
+        assert!(
+            args.iter()
+                .any(|a| *a == r"/LOG=C:\Мои программы\CommaDock\update-install.log")
+        );
+    }
 
     #[test]
     fn version_parse_and_order() {

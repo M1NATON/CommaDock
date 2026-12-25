@@ -5341,7 +5341,7 @@ dependencies = [
 
 [[package]]
 name = "prooflet"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -5357,7 +5357,7 @@ dependencies = [
 
 [[package]]
 name = "prooflet-core"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "anyhow",
  "fxtranslate",
