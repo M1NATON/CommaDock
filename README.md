@@ -1,22 +1,22 @@
-<p align="center"><img src="app/assets/brand.png" alt="CommaDock logo" width="112" height="112"></p>
+<p align="center"><img src="app/assets/brand.png" alt="Логотип CommaDock" width="112" height="112"></p>
 
 # CommaDock
 
-A small, local-first writing toolbar for Windows. Select text in a supported application,
-press **Alt+Q**, and choose an action: correct spelling and punctuation, restore punctuation,
-or translate between Russian and English. The toolbar sits beside the selection and replaces
-editable text directly when the safety checks pass. No account, external API key, or cloud
-inference is needed.
+Небольшая локальная панель для работы с текстом в Windows. Выделите текст в поддерживаемом
+приложении, нажмите **Alt+Q** и выберите действие: исправить орфографию и пунктуацию, расставить
+знаки препинания или перевести между русским и английским. Панель появляется рядом с выделением
+и заменяет редактируемый текст напрямую, если проверки безопасности прошли. Аккаунт, внешний
+API-ключ и облачные модели не нужны.
 
-<p align="center"><img src="docs/images/toolbar.png" alt="Compact selection toolbar"></p>
+<p align="center"><img src="docs/images/toolbar.png" alt="Компактная панель действий"></p>
 
-<details><summary>Settings preview</summary>
+<details><summary>Скриншот настроек</summary>
 
-![Settings](docs/images/settings.png)
+![Настройки](docs/images/settings.png)
 
 </details>
 
-## Features
+## Возможности
 
 - Native Rust and GPUI interface.
 - Russian and English spelling via installed Windows spell-check dictionaries.
@@ -27,33 +27,47 @@ inference is needed.
 - Configurable shortcut, appearance, translation target, and replace/copy mode.
 - Guarded direct replacement; if the selection or focus changed, the app refuses to paste.
 
-This is an early Windows x64 project. Not all applications expose editable text through
-Windows UI Automation. Password fields are excluded. Results may contain errors and should
-be checked before use. The application cannot be expected to correct all grammar or preserve
-rich-text markup. No automatic message submission is performed.
+Это ранний проект для Windows x64. Не все приложения отдают редактируемый текст через
+Windows UI Automation. Поля с паролями исключены. Результаты могут содержать ошибки — проверяйте
+их перед использованием. Приложение не обязано исправлять всю грамматику или сохранять
+форматирование rich-text. Автоматическая отправка сообщений не выполняется.
 
-## Usage
+## Использование
 
-Start CommaDock; it lives in the Windows notification area. Right-click the tray icon for Settings or Exit. Select text, press the configured shortcut (Alt+Q by default), and select Correct, Punctuation or Translate. Navigate with Left/Right or Tab/Shift+Tab and apply with Enter; Escape closes the toolbar. In Settings you can choose System, Light or Dark appearance, automatic or fixed translation target, and direct replacement or clipboard-only mode. Shortcut changes apply after restarting the app. A second launch opens the existing settings instead of starting another instance.
+Запустите CommaDock — он живёт в области уведомлений Windows. Правый клик по значку в трее —
+«Настройки» или «Выход». Выделите текст, нажмите настроенную горячую клавишу (по умолчанию Alt+Q)
+и выберите «Исправить», «Знаки» или «Перевести». Перемещение — стрелками влево/вправо или
+Tab/Shift+Tab, применение — Enter; Escape закрывает панель. В настройках можно выбрать оформление
+«Система», «Светлая» или «Тёмная», автоматический или фиксированный язык перевода и режим прямой
+замены или только копирования в буфер. Новая горячая клавиша применяется после перезапуска
+приложения. Повторный запуск открывает существующие настройки, а не создаёт второй экземпляр.
 
 ## Download for Windows
 
-**[Get CommaDock 0.2.0 — Windows x64 setup](https://github.com/M1NATON/CommaDock/releases/tag/v0.2.0)**
+**[Скачать CommaDock 0.3.0 — установщик для Windows x64](https://github.com/M1NATON/CommaDock/releases/tag/v0.3.0)**
 
-Choose `CommaDock-Setup-0.2.0-x64.exe`. The per-user installer needs internet once to download about 32 MB of Russian punctuation model files directly from a pinned Hugging Face revision, with SHA-256 verification. After installation, spelling, punctuation and translation work offline. No administrator rights, account, API key, Python or Rust are needed to run it. An unsigned installer may display a Windows SmartScreen prompt; the release includes a SHA-256 checksum. Do not disable your device's protections.
+Выберите `CommaDock-Setup-0.3.0-x64.exe`. Установщику для одного пользователя один раз нужен
+интернет, чтобы скачать около 32 МБ файлов русской модели пунктуации напрямую из закреплённой
+ревизии Hugging Face с проверкой SHA-256. После установки орфография, пунктуация и перевод работают
+офлайн. Для запуска не нужны права администратора, аккаунт, API-ключ, Python или Rust. Неподписанный
+установщик может показать предупреждение Windows SmartScreen; в релизе есть контрольная сумма
+SHA-256. Не отключайте защиту устройства.
 
-Windows 10 version 2004 (build 19041) or later, or Windows 11, x64 only. Exit CommaDock from its tray menu before installing an update. Settings are retained on uninstall.
+Windows 10 версии 2004 (сборка 19041) или новее либо Windows 11, только x64. Перед установкой
+обновления закройте CommaDock через меню в трее. Настройки сохраняются при удалении.
 
-**Русский:** скачайте установщик из Releases, выберите папку и дождитесь загрузки русской модели. После установки интернет не требуется. Для исправления орфографии нужны словари RU/EN в Windows. Выделите текст, нажмите Alt+Q.
+**Коротко:** скачайте установщик из Releases, выберите папку и дождитесь загрузки русской модели.
+После установки интернет не требуется. Для исправления орфографии нужны словари RU/EN в Windows.
+Выделите текст, нажмите Alt+Q.
 
-## Build from source
+## Сборка из исходников
 
-Requirements: Windows 10 (build 19041 or newer) or Windows 11 x64, Rust MSVC
-(toolchain tested: 1.100.1), Visual Studio C++ Build Tools and Windows SDK.
-Python 3 with zstandard is used only for the one-time asset setup. It is not a runtime dependency.
-Use a drive with enough free space for Cargo/GPUI builds.
+Требования: Windows 10 (сборка 19041 или новее) или Windows 11 x64, Rust MSVC (проверенный
+инструментарий: 1.100.1), Visual Studio C++ Build Tools и Windows SDK. Python 3 с zstandard нужен
+только для разовой подготовки ассетов и не является runtime-зависимостью. Используйте диск с
+достаточным свободным местом для сборки Cargo/GPUI.
 
-In a PowerShell terminal at the project root:
+В терминале PowerShell в корне проекта:
 
 ```powershell
 python -m venv .venv
@@ -69,15 +83,16 @@ cargo build --manifest-path app\Cargo.toml --locked -j 3
 & "$env:CARGO_TARGET_DIR\debug\prooflet.exe"
 ```
 
-The internal crate and build filename are still prooflet. The branded portable executable
-may be named CommaDock.exe. The setup downloads about 160 MB from named upstream sources
-and verifies file size and SHA-256 before installation. It includes a locked model/runtime
-manifest; subsequent use is offline. Existing matching files are reused, while mismatches
-are refused. Source tree does not bundle downloaded assets or builds.
+Внутреннее имя крейта и файла сборки по-прежнему prooflet. Брендированный portable-исполняемый
+файл может называться CommaDock.exe. Установщик скачивает около 160 МБ из указанных источников и
+проверяет размер и SHA-256 файлов перед установкой. В него включён закреплённый манифест
+моделей/runtime; дальнейшая работа идёт офлайн. Совпадающие существующие файлы переиспользуются,
+несовпадающие отклоняются. В дереве исходников скачанные ассеты и сборки не хранятся.
 
-## Tests
+## Тесты
 
-The same checks are available via `scripts/verify.ps1`; add `-Integration` for actual models and `-Offline` for cached Cargo dependencies.
+Те же проверки доступны через `scripts/verify.ps1`; добавьте `-Integration` для реальных моделей и
+`-Offline` для кешированных зависимостей Cargo.
 
 ```powershell
 cargo fmt --manifest-path app\Cargo.toml --check
@@ -87,13 +102,15 @@ cargo test --manifest-path app\Cargo.toml --locked -j 3
 & "$env:CARGO_TARGET_DIR\debug\prooflet.exe" --self-test
 ```
 
-The engine self-test exercises actual local models; the installed RU/EN Windows spelling
-dictionaries are required. The optional core punctuation test uses PROOFLET_PUNCT_MODEL
-pointing to models/rupunct. Unit tests alone do not prove native hotkey and paste compatibility.
+Самопроверка движка использует реальные локальные модели; нужны установленные словари RU/EN
+Windows. Необязательный тест пунктуации в core использует PROOFLET_PUNCT_MODEL с указанием на
+models/rupunct. Юнит-тесты сами по себе не доказывают совместимость нативной горячей клавиши и
+вставки.
 
-## Privacy and licenses
+## Конфиденциальность и лицензии
 
-Original CommaDock source code is licensed under [MIT](LICENSE). Third-party software, icons and model weights retain their upstream licenses.
+Исходный код CommaDock распространяется под лицензией [MIT](LICENSE). Стороннее ПО, значки и веса
+моделей сохраняют свои лицензии.
 
 No selected text is sent to model providers during processing. Direct replacement uses
 Windows UI Automation and temporarily places the result in the clipboard; applications
@@ -101,11 +118,3 @@ with clipboard monitoring may observe it. One-time setup contacts model and runt
 download hosts. See [Third-party notices](docs/THIRD_PARTY.md) and
 [release checklist](docs/RELEASE.md). The binary installer includes third-party notices and corresponding source archives;
 third-party assets retain their upstream licenses.
-
----
-
-**Для русскоязычных пользователей:** выделите текст, нажмите Alt+Q, выберите коррекцию,
-пунктуацию или перевод. Программа работает локально после установки моделей. Если исходное
-поле изменилось либо не поддерживает UI Automation, автоматическая вставка не выполняется.
-Английские и русские словари Windows должны быть установлены. Сборка и установка
-моделей описаны выше; Python нужен только на этапе загрузки.

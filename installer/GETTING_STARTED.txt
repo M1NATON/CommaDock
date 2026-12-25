@@ -1,4 +1,4 @@
-CommaDock 0.2.0 — offline writing toolbar
+CommaDock 0.3.0 — offline writing toolbar
 
 1. Start CommaDock. It lives in your Windows notification area.
 2. Select editable text and press Alt+Q.

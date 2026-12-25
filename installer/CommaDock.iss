@@ -66,3 +66,4 @@ Name: "{autodesktop}\CommaDock"; Filename: "{app}\CommaDock.exe"; Parameters: "-
 
 [Run]
 Filename: "{app}\CommaDock.exe"; Parameters: "--settings"; WorkingDir: "{app}"; Description: "{cm:LaunchProgram,CommaDock}"; Flags: nowait postinstall skipifsilent runasoriginaluser
+Filename: "{app}\CommaDock.exe"; WorkingDir: "{app}"; Flags: nowait; Check: IsUpdater
