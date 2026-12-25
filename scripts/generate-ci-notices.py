@@ -46,7 +46,7 @@ def main() -> int:
             "cargo", "metadata", "--manifest-path", str(ROOT / "app/Cargo.toml"),
             "--locked", "--filter-platform", "x86_64-pc-windows-msvc", "--format-version", "1",
         ],
-        check=True, capture_output=True, text=True,
+        check=True, capture_output=True,
     )
     data = json.loads(metadata.stdout)
     packages = {p["id"]: p for p in data["packages"]}
