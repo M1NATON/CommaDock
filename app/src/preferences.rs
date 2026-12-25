@@ -34,23 +34,38 @@ pub enum Target {
     English,
     Russian,
 }
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Preferences {
     pub shortcut: Shortcut,
     pub appearance: Appearance,
     pub target: Target,
     pub copy_only: bool,
+    pub auto_check_updates: bool,
+}
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            shortcut: Shortcut::default(),
+            appearance: Appearance::default(),
+            target: Target::default(),
+            copy_only: false,
+            auto_check_updates: true,
+        }
+    }
 }
 impl Global for Preferences {}
-pub fn path() -> PathBuf {
+/// Writable per-user directory; survives uninstall and is never shared with the install dir.
+pub fn dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("COMMADOCK_CONFIG_DIR") {
-        return PathBuf::from(dir).join("preferences-v1.txt");
+        return PathBuf::from(dir);
     }
     std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir)
         .join("CommaDock")
-        .join("preferences-v1.txt")
+}
+pub fn path() -> PathBuf {
+    dir().join("preferences-v1.txt")
 }
 impl Preferences {
     fn parse(s: &str) -> Self {
@@ -65,6 +80,7 @@ impl Preferences {
                     ("target", "en") => p.target = Target::English,
                     ("target", "ru") => p.target = Target::Russian,
                     ("copy_only", "true") => p.copy_only = true,
+                    ("auto_check_updates", "false") => p.auto_check_updates = false,
                     _ => {}
                 }
             }
@@ -73,7 +89,7 @@ impl Preferences {
     }
     fn encode(self) -> String {
         format!(
-            "shortcut={}\nappearance={}\ntarget={}\ncopy_only={}\n",
+            "shortcut={}\nappearance={}\ntarget={}\ncopy_only={}\nauto_check_updates={}\n",
             match self.shortcut {
                 Shortcut::AltQ => "alt-q",
                 Shortcut::CtrlAltQ => "ctrl-alt-q",
@@ -89,7 +105,8 @@ impl Preferences {
                 Target::English => "en",
                 Target::Russian => "ru",
             },
-            self.copy_only
+            self.copy_only,
+            self.auto_check_updates
         )
     }
     pub fn load() -> Self {
@@ -144,6 +161,7 @@ mod tests {
             appearance: Appearance::Dark,
             target: Target::Russian,
             copy_only: true,
+            auto_check_updates: false,
         };
         assert_eq!(Preferences::parse(&p.encode()), p)
     }

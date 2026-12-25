@@ -28,6 +28,18 @@ Visual Studio C++ Build Tools, Windows SDK and no private paths. The unit test j
 need no model downloads; a separate optional integration job can invoke the asset setup
 and self-test. A CI recipe still needs to actually run before a green badge is claimed.
 
+## Publishing a release the updater will accept
+
+- The tag must be `v<major>.<minor>.<patch>` and match `app/Cargo.toml`; `CHANGELOG.md` needs a
+  matching `## <version>` section. `scripts/check-release-version.ps1 -Tag vX.Y.Z` verifies both
+  and `.github/workflows/release-check.yml` runs it on tag push.
+- Upload the installer under the exact asset name `CommaDock-Setup-<version>-x64.exe` together
+  with `SHA256SUMS.txt`. The updater only trusts a release asset whose `digest` (or the checksum
+  file entry) is a lowercase SHA-256, and refuses a release without one.
+- The asset must be downloadable from `https://github.com/M1NATON/CommaDock/releases/download/...`;
+  the updater rejects other hosts and redirects to unknown hosts.
+- Keep the version numeric: prerelease tags are ignored by the updater.
+
 ## Later binary release
 
 Package only the tested executable, original logo/metadata, setup or verified runtime as

@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.0
+
+- Added update checking against the public GitHub release feed (`api.github.com/repos/M1NATON/CommaDock/releases/latest`).
+- The downloaded installer is verified by size and SHA-256 (release asset digest, cross-checked with the published `SHA256SUMS.txt`) before it is stored under `%LOCALAPPDATA%\CommaDock\updates` or launched; a mismatch removes the file.
+- Settings → Обновления: current version, manual check, download, install and restart; automatic check on startup, switchable in Settings.
+- Tray: «Проверить обновления…» and a balloon notice when a newer version is published.
+- The installer refuses to downgrade a newer installed version.
+- Uses the already locked `serde_json` and `sha2` crates plus the already linked `windows` WinHTTP bindings, so no new packages or notice inventory changes.
+- Automatic in-place installation is offered only for an installed copy; portable builds open the release page.
+
 ## 0.2.0
 
 - Added keyboard navigation in the compact selection toolbar: Left/Right, Tab/Shift+Tab, Enter, Escape, and Ctrl+1/2/3.

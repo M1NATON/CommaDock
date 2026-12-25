@@ -796,6 +796,10 @@ mod win {
                                         Some(crate::tray::MenuCommand::Settings) => {
                                             let _ = tx.send_blocking(Event::OpenSettings);
                                         }
+                                        Some(crate::tray::MenuCommand::CheckUpdate) => {
+                                            // Network work never runs on the hotkey thread.
+                                            std::thread::spawn(crate::update::manual_check);
+                                        }
                                         Some(crate::tray::MenuCommand::Exit) => break,
                                         None => {}
                                     },
@@ -805,6 +809,13 @@ mod win {
                         }
                         crate::tray::OPEN_SETTINGS => {
                             let _ = tx.send_blocking(Event::OpenSettings);
+                        }
+                        crate::tray::NOTIFY => {
+                            if let Some(tray) = &tray {
+                                if let Some((title, text)) = crate::tray::take_notice() {
+                                    tray.notify(&title, &text);
+                                }
+                            }
                         }
                         crate::tray::EXIT => break,
                         crate::tray::RESTORE => {

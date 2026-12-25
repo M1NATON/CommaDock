@@ -15,6 +15,7 @@ mod platform;
 mod preferences;
 mod settings;
 mod tray;
+mod update;
 use preferences::{Preferences, Target};
 
 actions!(
@@ -163,6 +164,12 @@ impl Strip {
             drop(tx)
         } else {
             platform::hotkeys(tx, test_hotkey, cx.global::<Preferences>().shortcut);
+            if !test_hotkey {
+                std::thread::spawn(|| {
+                    std::thread::sleep(Duration::from_secs(3));
+                    update::auto_check();
+                });
+            }
         }
         let activation = cx.observe_window_activation(window, |this, window, _| {
             if !this.preview && !this.busy && !window.is_window_active() {

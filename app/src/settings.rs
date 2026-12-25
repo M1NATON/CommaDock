@@ -1,4 +1,5 @@
 use crate::preferences::{Appearance, Preferences, Shortcut, Target};
+use crate::update::{self, Update};
 use gpui_kit::{
     component::{
         ActiveTheme, Sizable,
@@ -7,6 +8,7 @@ use gpui_kit::{
     },
     *,
 };
+use std::path::PathBuf;
 #[derive(Default)]
 pub struct SettingsWindow {
     handle: Option<AnyWindowHandle>,
@@ -23,11 +25,11 @@ pub fn open(cx: &mut App) {
         return;
     }
     cx.global_mut::<SettingsWindow>().opening = true;
-    let bounds = Bounds::centered(None, size(px(488.), px(382.)), cx);
+    let bounds = Bounds::centered(None, size(px(488.), px(512.)), cx);
     let task = open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
-            window_min_size: Some(size(px(488.), px(382.))),
+            window_min_size: Some(size(px(488.), px(512.))),
             titlebar: None,
             is_resizable: false,
             ..Default::default()
@@ -51,6 +53,19 @@ struct SettingsView {
     draft: Preferences,
     original: Preferences,
     notice: Option<String>,
+    update: UpdateState,
+}
+
+#[derive(Default)]
+enum UpdateState {
+    #[default]
+    Idle,
+    Checking,
+    Available(Update),
+    Downloading(Update),
+    Ready(PathBuf, Update),
+    UpToDate,
+    Error(String),
 }
 /// Choices are small, closed sets. The menu exposes only the current value at rest;
 /// checked choices and arrow-key navigation are provided by the native GPUI menu.
@@ -60,6 +75,7 @@ enum Choice {
     Look(Appearance),
     Language(Target),
     Copy(bool),
+    AutoCheck(bool),
 }
 impl Choice {
     fn label(self) -> &'static str {
@@ -73,6 +89,8 @@ impl Choice {
             Self::Language(Target::Russian) => "На русский",
             Self::Copy(false) => "Заменить выделение",
             Self::Copy(true) => "Скопировать",
+            Self::AutoCheck(true) => "Проверять автоматически",
+            Self::AutoCheck(false) => "Только вручную",
         }
     }
     fn options(self) -> Vec<Self> {
@@ -85,6 +103,7 @@ impl Choice {
                 .map(Self::Language)
                 .to_vec(),
             Self::Copy(_) => vec![Self::Copy(false), Self::Copy(true)],
+            Self::AutoCheck(_) => vec![Self::AutoCheck(true), Self::AutoCheck(false)],
         }
     }
     fn apply(self, p: &mut Preferences) {
@@ -93,6 +112,7 @@ impl Choice {
             Self::Look(a) => p.appearance = a,
             Self::Language(t) => p.target = t,
             Self::Copy(v) => p.copy_only = v,
+            Self::AutoCheck(v) => p.auto_check_updates = v,
         }
     }
 }
@@ -105,7 +125,173 @@ impl SettingsView {
             draft: p,
             original: p,
             notice: None,
+            update: UpdateState::Idle,
         }
+    }
+
+    fn check_now(&mut self, cx: &mut Context<Self>) {
+        if matches!(
+            self.update,
+            UpdateState::Checking | UpdateState::Downloading(_)
+        ) {
+            return;
+        }
+        self.update = UpdateState::Checking;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let job = cx.background_executor().spawn(async {
+                update::check(update::Version::current()).map_err(|e| format!("{e:#}"))
+            });
+            let result = job.await;
+            let _ = this.update(cx, |this, cx| {
+                this.update = match result {
+                    Ok(Some(u)) => UpdateState::Available(u),
+                    Ok(None) => UpdateState::UpToDate,
+                    Err(e) => UpdateState::Error(e),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn download_now(&mut self, target: Update, cx: &mut Context<Self>) {
+        if matches!(self.update, UpdateState::Downloading(_)) {
+            return;
+        }
+        let pending = target.clone();
+        self.update = UpdateState::Downloading(target.clone());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let job = cx.background_executor().spawn(async move {
+                update::download(&target, &update::updates_dir()).map_err(|e| format!("{e:#}"))
+            });
+            let result = job.await;
+            let _ = this.update(cx, |this, cx| {
+                this.update = match result {
+                    Ok(path) => UpdateState::Ready(path, pending),
+                    Err(e) => UpdateState::Error(e),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn install_now(&mut self, path: &PathBuf, target: &Update, cx: &mut Context<Self>) {
+        if update::installed_dir().is_none() {
+            self.update = UpdateState::Error(
+                "Автоустановка только для установленной копии: откройте страницу релиза".into(),
+            );
+            cx.notify();
+            return;
+        }
+        match update::launch_installer(path, target) {
+            Ok(()) => cx.quit(),
+            Err(e) => {
+                self.update = UpdateState::Error(format!("{e:#}"));
+                cx.notify();
+            }
+        }
+    }
+
+    fn update_section(&self, cx: &mut Context<Self>) -> Div {
+        let current = update::Version::current();
+        let (status, action): (String, Option<(&'static str, u8)>) = match &self.update {
+            UpdateState::Idle => (
+                format!("Установлена версия {current}"),
+                Some(("Проверить", 0)),
+            ),
+            UpdateState::Checking => ("Проверяю обновления…".into(), None),
+            UpdateState::UpToDate => (
+                format!("Версия {current} — последняя"),
+                Some(("Проверить снова", 0)),
+            ),
+            UpdateState::Available(u) => (
+                format!("Доступна версия {} ({})", u.version, u.human_size()),
+                Some(("Скачать", 1)),
+            ),
+            UpdateState::Downloading(u) => (
+                format!("Загружаю {} ({})…", u.version, u.human_size()),
+                None,
+            ),
+            UpdateState::Ready(_, u) => (
+                format!("Версия {} загружена", u.version),
+                Some((
+                    if update::installed_dir().is_some() {
+                        "Установить и перезапустить"
+                    } else {
+                        "Страница релиза"
+                    },
+                    if update::installed_dir().is_some() {
+                        2
+                    } else {
+                        3
+                    },
+                )),
+            ),
+            UpdateState::Error(e) => (format!("Ошибка: {e}"), Some(("Повторить", 0))),
+        };
+        let available = match &self.update {
+            UpdateState::Available(u) => Some(u.clone()),
+            _ => None,
+        };
+        let ready: Option<(PathBuf, Update)> = match &self.update {
+            UpdateState::Ready(p, u) => Some((p.clone(), u.clone())),
+            _ => None,
+        };
+        let ready_for_click = ready.clone();
+        let mut row = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .h_12()
+            .gap_3()
+            .child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .child(div().text_sm().child(status))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("Источник: github.com/M1NATON/CommaDock"),
+                    ),
+            );
+        if let Some((label, kind)) = action {
+            let button = Button::new("update-action")
+                .ghost()
+                .small()
+                .label(label)
+                .on_click(cx.listener(move |this, _, _, cx| match kind {
+                    0 => this.check_now(cx),
+                    1 => {
+                        if let Some(u) = available.clone() {
+                            this.download_now(u, cx)
+                        }
+                    }
+                    2 => {
+                        if let Some((path, u)) = &ready_for_click {
+                            let (path, u) = (path.clone(), u.clone());
+                            this.install_now(&path, &u, cx)
+                        }
+                    }
+                    _ => {
+                        if let Some((_, target)) = &ready_for_click {
+                            if let Err(e) = update::open_url(&update::release_url(&target.version))
+                            {
+                                this.update = UpdateState::Error(format!("{e:#}"));
+                                cx.notify();
+                            }
+                        }
+                    }
+                }));
+            row = row.child(button);
+        }
+        row
     }
     fn save(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         match self.draft.save() {
@@ -305,7 +491,17 @@ impl Render for SettingsView {
                         "Для панели и настроек",
                         Choice::Look(self.draft.appearance),
                         cx,
-                    )),
+                    ))
+                    .child(div().h_3())
+                    .child(Self::group("Обновления", cx))
+                    .child(self.row(
+                        "auto-update",
+                        "Проверка обновлений",
+                        "GitHub Releases · при запуске",
+                        Choice::AutoCheck(self.draft.auto_check_updates),
+                        cx,
+                    ))
+                    .child(self.update_section(cx)),
             )
             .child(
                 div()

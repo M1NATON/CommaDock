@@ -1,0 +1,30 @@
+name: release-check
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Tag to validate (for example v0.3.0)'
+        required: true
+
+jobs:
+  version-contract:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tag matches app version and CHANGELOG
+        shell: pwsh
+        run: |
+          $tag = '${{ github.ref_name }}'
+          if ('${{ github.event_name }}' -eq 'workflow_dispatch') { $tag = '${{ inputs.tag }}' }
+          ./scripts/check-release-version.ps1 -Tag $tag
+      - name: Release asset contract
+        shell: pwsh
+        run: |
+          # The updater only accepts this exact asset name and a sha256 digest.
+          $version = (Select-String -Path app/Cargo.toml -Pattern '^version\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+)"' | Select-Object -First 1).Matches.Groups[1].Value
+          $expected = "CommaDock-Setup-$version-x64.exe"
+          Write-Output "Updater expects asset: $expected"
+          Write-Output 'Publish it together with SHA256SUMS.txt and a sha256 asset digest.'

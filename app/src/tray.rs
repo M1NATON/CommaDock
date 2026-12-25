@@ -6,8 +6,8 @@ use windows::{
         Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM},
         UI::{
             Shell::{
-                NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
-                Shell_NotifyIconW,
+                NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE,
+                NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW,
             },
             WindowsAndMessaging::*,
         },
@@ -19,7 +19,21 @@ pub const RESTORE: u32 = WM_APP + 2;
 pub const OPEN_SETTINGS: u32 = WM_APP + 3;
 pub const EXIT: u32 = WM_APP + 4;
 pub const FORWARD: u32 = WM_APP + 5;
+pub const NOTIFY: u32 = WM_APP + 6;
 static TASKBAR: AtomicU32 = AtomicU32::new(0);
+static NOTICE: std::sync::Mutex<Option<(String, String)>> = std::sync::Mutex::new(None);
+
+/// Queues a balloon notification and wakes the tray message loop.
+pub fn queue_notice(title: &str, text: &str) {
+    if let Ok(mut slot) = NOTICE.lock() {
+        *slot = Some((title.to_owned(), text.to_owned()));
+    }
+    let _ = request(NOTIFY);
+}
+
+pub fn take_notice() -> Option<(String, String)> {
+    NOTICE.lock().ok().and_then(|mut slot| slot.take())
+}
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if msg != 0 && msg == TASKBAR.load(Ordering::Relaxed) {
         let _ = unsafe { PostMessageW(Some(hwnd), RESTORE, WPARAM(0), LPARAM(0)) };
@@ -33,6 +47,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
 }
 pub enum MenuCommand {
     Settings,
+    CheckUpdate,
     Exit,
 }
 pub struct Tray {
@@ -119,10 +134,25 @@ impl Tray {
     pub fn add(&self) -> bool {
         unsafe { Shell_NotifyIconW(NIM_ADD, &self.data).as_bool() }
     }
+    pub fn notify(&self, title: &str, text: &str) {
+        let mut data = self.data.clone();
+        data.uFlags = NIF_INFO;
+        data.dwInfoFlags = NIIF_INFO;
+        for (dst, src) in data.szInfoTitle.iter_mut().zip(title.encode_utf16()) {
+            *dst = src;
+        }
+        for (dst, src) in data.szInfo.iter_mut().zip(text.encode_utf16()) {
+            *dst = src;
+        }
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &data);
+        }
+    }
     pub fn menu(&self) -> Option<MenuCommand> {
         unsafe {
             let menu = CreatePopupMenu().ok()?;
             let _ = AppendMenuW(menu, MF_STRING, 1, w!("Настройки…"));
+            let _ = AppendMenuW(menu, MF_STRING, 3, w!("Проверить обновления…"));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, w!(""));
             let _ = AppendMenuW(menu, MF_STRING, 2, w!("Выход"));
             let mut point = POINT::default();
@@ -145,6 +175,7 @@ impl Tray {
             let _ = PostMessageW(Some(self.hwnd), WM_NULL, WPARAM(0), LPARAM(0));
             match command {
                 1 => Some(MenuCommand::Settings),
+                3 => Some(MenuCommand::CheckUpdate),
                 2 => Some(MenuCommand::Exit),
                 _ => None,
             }
