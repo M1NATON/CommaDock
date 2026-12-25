@@ -1,0 +1,40 @@
+name: windows-ci
+
+on:
+  pull_request:
+  push:
+    branches: ['**']
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: windows-latest
+    env:
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.100.1'
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Format
+        shell: pwsh
+        run: |
+          cargo fmt --manifest-path core/Cargo.toml --check
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo fmt --manifest-path app/Cargo.toml --check
+      - name: Clippy
+        shell: pwsh
+        run: |
+          cargo clippy --manifest-path core/Cargo.toml --locked --all-targets -- -D warnings
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo clippy --manifest-path app/Cargo.toml --locked --all-targets -- -D warnings
+      - name: Unit tests
+        shell: pwsh
+        run: |
+          cargo test --manifest-path core/Cargo.toml --locked -j 3
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test --manifest-path app/Cargo.toml --locked -j 3

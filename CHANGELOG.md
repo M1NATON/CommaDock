@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.0
+
+- Preview changes before replacing a selection, recover the last result and undo a verified replacement.
+- Added direct shortcuts, startup options, a personal dictionary and application exclusions.
+- Added case conversion, keyboard layout correction, space cleanup and typography tools.
+- Process mixed-language paragraphs and long sentences while preserving technical fragments, indentation and line endings.
+- Reuse local models between operations and verify downloaded installers in the background.
+
 ## 0.3.0
 
 - Added update checking against the public GitHub release feed (`api.github.com/repos/M1NATON/CommaDock/releases/latest`).

@@ -1,8 +1,13 @@
+use anyhow::Context;
 use gpui_kit::{
     App, Global, Window,
     component::{Theme, ThemeMode},
 };
-use std::{fs, io::Write, path::PathBuf};
+use std::{
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Shortcut {
     #[default]
@@ -41,6 +46,10 @@ pub struct Preferences {
     pub target: Target,
     pub copy_only: bool,
     pub auto_check_updates: bool,
+    pub preview_changes: bool,
+    pub direct_keys: bool,
+    pub startup_notice: bool,
+    pub start_hidden: bool,
 }
 impl Default for Preferences {
     fn default() -> Self {
@@ -50,6 +59,10 @@ impl Default for Preferences {
             target: Target::default(),
             copy_only: false,
             auto_check_updates: true,
+            preview_changes: false,
+            direct_keys: false,
+            startup_notice: false,
+            start_hidden: true,
         }
     }
 }
@@ -67,6 +80,61 @@ pub fn dir() -> PathBuf {
 pub fn path() -> PathBuf {
     dir().join("preferences-v1.txt")
 }
+pub fn word_exceptions_path() -> PathBuf {
+    dir().join("word-exceptions.txt")
+}
+pub fn excluded_apps_path() -> PathBuf {
+    dir().join("excluded-apps.txt")
+}
+const MAX_LIST_BYTES: u64 = 64 * 1024;
+fn read_list(path: &Path) -> anyhow::Result<Option<String>> {
+    match fs::metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("Не удалось прочитать {}", path.display())),
+        Ok(m) if m.len() > MAX_LIST_BYTES => anyhow::bail!("Список слишком большой"),
+        Ok(_) => fs::read_to_string(path)
+            .map(Some)
+            .with_context(|| format!("Не удалось прочитать {}", path.display())),
+    }
+}
+fn parse_words(text: &str) -> Vec<String> {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(str::to_owned)
+        .collect()
+}
+fn parse_excluded(text: &str) -> Vec<String> {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .filter_map(|line| {
+            let name = line.rsplit(['\\', '/']).next()?.trim().to_ascii_lowercase();
+            if name.is_empty() {
+                return None;
+            }
+            Some(if name.ends_with(".exe") {
+                name
+            } else {
+                format!("{name}.exe")
+            })
+        })
+        .collect()
+}
+/// Words that spelling must leave untouched. Unreadable list means no exceptions.
+pub fn word_exceptions() -> Vec<String> {
+    read_list(&word_exceptions_path())
+        .ok()
+        .flatten()
+        .map(|text| parse_words(&text))
+        .unwrap_or_default()
+}
+/// Executables whose selections are not processed. A read error must disable exclusions.
+pub fn excluded_apps() -> anyhow::Result<Vec<String>> {
+    Ok(read_list(&excluded_apps_path())?
+        .map(|text| parse_excluded(&text))
+        .unwrap_or_default())
+}
 impl Preferences {
     fn parse(s: &str) -> Self {
         let mut p = Self::default();
@@ -81,6 +149,10 @@ impl Preferences {
                     ("target", "ru") => p.target = Target::Russian,
                     ("copy_only", "true") => p.copy_only = true,
                     ("auto_check_updates", "false") => p.auto_check_updates = false,
+                    ("preview_changes", "true") => p.preview_changes = true,
+                    ("direct_keys", "true") => p.direct_keys = true,
+                    ("startup_notice", "true") => p.startup_notice = true,
+                    ("start_hidden", "false") => p.start_hidden = false,
                     _ => {}
                 }
             }
@@ -89,7 +161,7 @@ impl Preferences {
     }
     fn encode(self) -> String {
         format!(
-            "shortcut={}\nappearance={}\ntarget={}\ncopy_only={}\nauto_check_updates={}\n",
+            "shortcut={}\nappearance={}\ntarget={}\ncopy_only={}\nauto_check_updates={}\npreview_changes={}\ndirect_keys={}\nstartup_notice={}\nstart_hidden={}\n",
             match self.shortcut {
                 Shortcut::AltQ => "alt-q",
                 Shortcut::CtrlAltQ => "ctrl-alt-q",
@@ -106,7 +178,11 @@ impl Preferences {
                 Target::Russian => "ru",
             },
             self.copy_only,
-            self.auto_check_updates
+            self.auto_check_updates,
+            self.preview_changes,
+            self.direct_keys,
+            self.startup_notice,
+            self.start_hidden
         )
     }
     pub fn load() -> Self {
@@ -162,6 +238,10 @@ mod tests {
             target: Target::Russian,
             copy_only: true,
             auto_check_updates: false,
+            preview_changes: true,
+            direct_keys: true,
+            startup_notice: true,
+            start_hidden: false,
         };
         assert_eq!(Preferences::parse(&p.encode()), p)
     }
@@ -171,5 +251,28 @@ mod tests {
             Preferences::parse("shortcut=invalid\nunknown=value"),
             Preferences::default()
         )
+    }
+    #[test]
+    fn new_defaults() {
+        let p = Preferences::default();
+        assert!(p.start_hidden);
+        assert!(!p.preview_changes && !p.direct_keys && !p.startup_notice);
+    }
+    #[test]
+    fn parses_lists() {
+        assert_eq!(
+            parse_words("# Comment\n CommaDock \n\nProoflet\n"),
+            vec!["CommaDock", "Prooflet"]
+        );
+        assert_eq!(
+            parse_excluded("# apps\nTelegram\nC:\\Apps\\Notepad.EXE\nexplorer.exe\n"),
+            vec!["telegram.exe", "notepad.exe", "explorer.exe"]
+        );
+    }
+    #[test]
+    fn missing_list_is_empty() {
+        let dir = std::env::temp_dir().join(format!("commadock-list-test-{}", std::process::id()));
+        let path = dir.join("missing.txt");
+        assert_eq!(read_list(&path).unwrap(), None);
     }
 }

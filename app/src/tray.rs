@@ -47,6 +47,8 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
 }
 pub enum MenuCommand {
     Settings,
+    LastResult,
+    Original,
     CheckUpdate,
     Exit,
 }
@@ -135,7 +137,7 @@ impl Tray {
         unsafe { Shell_NotifyIconW(NIM_ADD, &self.data).as_bool() }
     }
     pub fn notify(&self, title: &str, text: &str) {
-        let mut data = self.data.clone();
+        let mut data = self.data;
         data.uFlags = NIF_INFO;
         data.dwInfoFlags = NIIF_INFO;
         for (dst, src) in data.szInfoTitle.iter_mut().zip(title.encode_utf16()) {
@@ -151,6 +153,9 @@ impl Tray {
     pub fn menu(&self) -> Option<MenuCommand> {
         unsafe {
             let menu = CreatePopupMenu().ok()?;
+            let _ = AppendMenuW(menu, MF_STRING, 4, w!("Последний результат"));
+            let _ = AppendMenuW(menu, MF_STRING, 5, w!("Оригинал замены"));
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, w!(""));
             let _ = AppendMenuW(menu, MF_STRING, 1, w!("Настройки…"));
             let _ = AppendMenuW(menu, MF_STRING, 3, w!("Проверить обновления…"));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, w!(""));
@@ -176,6 +181,8 @@ impl Tray {
             match command {
                 1 => Some(MenuCommand::Settings),
                 3 => Some(MenuCommand::CheckUpdate),
+                4 => Some(MenuCommand::LastResult),
+                5 => Some(MenuCommand::Original),
                 2 => Some(MenuCommand::Exit),
                 _ => None,
             }

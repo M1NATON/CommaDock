@@ -10,7 +10,13 @@ use gpui_kit::{
 use prooflet_core::{Direction, EnglishPunctuator, Punctuator, Translator};
 use std::{path::PathBuf, time::Duration};
 mod appearance;
+mod engine;
+use engine::{Engine, Tool};
 use gpui_kit::prelude::FluentBuilder;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 mod platform;
 mod preferences;
 mod settings;
@@ -26,6 +32,8 @@ actions!(
         TranslateSelection,
         PreviousOperation,
         NextOperation,
+        OpenTools,
+        ConfirmReview,
         HidePopup,
         QuitProoflet
     ]
@@ -35,6 +43,7 @@ enum Operation {
     Correct,
     Punctuation,
     Translate,
+    Tool(Tool),
 }
 impl Operation {
     const ALL: [Self; 3] = [Self::Correct, Self::Punctuation, Self::Translate];
@@ -44,6 +53,7 @@ impl Operation {
             Self::Correct => 0,
             Self::Punctuation => 1,
             Self::Translate => 2,
+            Self::Tool(_) => unreachable!("tools are outside the primary toolbar"),
         }
     }
 
@@ -58,6 +68,7 @@ impl Operation {
             Self::Correct => "Исправить",
             Self::Punctuation => "Знаки",
             Self::Translate => "Перевести",
+            Self::Tool(tool) => tool.label(),
         }
     }
     fn id(self) -> &'static str {
@@ -65,6 +76,7 @@ impl Operation {
             Self::Correct => "correct",
             Self::Punctuation => "punct",
             Self::Translate => "translate",
+            Self::Tool(tool) => tool.label(),
         }
     }
     fn icon(self) -> Icon {
@@ -72,6 +84,7 @@ impl Operation {
             Self::Correct => icon(include_bytes!("../assets/spell-check.svg")),
             Self::Punctuation => icon(include_bytes!("../assets/text-cursor-input.svg")),
             Self::Translate => icon(include_bytes!("../assets/languages.svg")),
+            Self::Tool(_) => icon(include_bytes!("../assets/text-cursor-input.svg")),
         }
     }
     fn tooltip(self) -> &'static str {
@@ -79,55 +92,58 @@ impl Operation {
             Self::Correct => "Орфография и пунктуация · Ctrl+1",
             Self::Punctuation => "Только пунктуация · Ctrl+2",
             Self::Translate => "RU ↔ EN · Ctrl+3",
+            Self::Tool(tool) => tool.label(),
         }
     }
 }
 fn icon(bytes: &'static [u8]) -> Icon {
     Icon::default().data(bytes)
 }
-fn punctuation(models: &std::path::Path, text: &str) -> anyhow::Result<String> {
-    let result = match Direction::from_text(text) {
-        Direction::RuEn => Punctuator::load(&models.join("rupunct"))?.restore(text)?,
-        Direction::EnRu => EnglishPunctuator::load(&models.join("enpunct"))?.restore(text)?,
-    };
-    anyhow::ensure!(
-        prooflet_core::punctuation_preserves_words(text, &result),
-        "Пунктуация не должна менять слова"
-    );
-    Ok(result)
+struct Undo {
+    source: platform::Capture,
+    result: Arc<str>,
+    sent: std::time::Instant,
 }
-fn transform(
-    models: &std::path::Path,
-    op: Operation,
-    source: &str,
-    target: Target,
-) -> anyhow::Result<String> {
-    anyhow::ensure!(
-        !source.trim().is_empty() && source.len() <= prooflet_core::MAX_INPUT,
-        "Нет подходящего выделения"
-    );
-    match op {
-        Operation::Correct => {
-            let corrected = platform::spelling(source)?;
-            punctuation(models, &corrected)
-        }
-        Operation::Punctuation => punctuation(models, source),
-        Operation::Translate => {
-            let direction = Direction::from_text(source);
-            if matches!(
-                (target, direction),
-                (Target::Russian, Direction::RuEn) | (Target::English, Direction::EnRu)
-            ) {
-                return Ok(source.to_owned());
-            }
-            Translator::load(&models.join("translation"), direction)?
-        }
-        .translate(source),
+impl Undo {
+    fn matches(&self, selection: &platform::Capture) -> bool {
+        undo_allowed(
+            self.sent.elapsed(),
+            platform::same_field(&self.source, selection),
+            selection.editable(),
+            selection.text(),
+            &self.result,
+        )
     }
 }
-
-/// One selection, one user command, one result. Text stays in its source app.
-/// No editor widgets, persistent history, background polling, or network.
+fn undo_allowed(
+    age: Duration,
+    same_field: bool,
+    editable: bool,
+    selected: &str,
+    result: &str,
+) -> bool {
+    age < Duration::from_secs(300) && same_field && editable && selected == result
+}
+fn copy_checked(text: &str, cx: &mut App) -> Option<u32> {
+    cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
+    let seq = platform::clipboard_sequence();
+    (seq != 0 && platform::clipboard_matches(text) && platform::clipboard_sequence() == seq)
+        .then_some(seq)
+}
+fn changed_words<'a>(
+    source: &'a str,
+    result: &'a str,
+) -> impl Iterator<Item = std::ops::Range<usize>> + 'a {
+    let mut before = source.split_whitespace();
+    result.split_whitespace().filter_map(move |word| {
+        let previous = before.next();
+        (previous != Some(word)).then(|| {
+            let start = word.as_ptr() as usize - result.as_ptr() as usize;
+            start..start + word.len()
+        })
+    })
+}
+const BAR_WIDTH: f32 = 368.;
 struct Strip {
     capture: Option<platform::Capture>,
     focus: FocusHandle,
@@ -136,8 +152,13 @@ struct Strip {
     generation: u64,
     notice: Option<SharedString>,
     detail: Option<SharedString>,
-    fallback: Option<String>,
-    models: PathBuf,
+    last: Option<Arc<str>>,
+    undo: Option<Undo>,
+    show_copy: bool,
+    reviewing: bool,
+    tools: bool,
+    cancelled: Arc<AtomicBool>,
+    engine: Engine,
     preview: bool,
     test_hotkey: bool,
     _hotkey_task: Task<()>,
@@ -158,7 +179,7 @@ impl Strip {
         } else {
             focus.focus(window, cx);
         }
-        let models = models_dir();
+        let engine = Engine::new(models_dir());
         let (tx, rx) = async_channel::bounded(2);
         if preview {
             drop(tx)
@@ -167,6 +188,7 @@ impl Strip {
             if !test_hotkey {
                 std::thread::spawn(|| {
                     std::thread::sleep(Duration::from_secs(3));
+                    update::cleanup_old_installers();
                     update::auto_check();
                 });
             }
@@ -180,11 +202,48 @@ impl Strip {
             while let Ok(message) = rx.recv().await {
                 if this
                     .update_in(cx, |this, window, cx| {
+                        let mut direct = None;
                         let message = match message {
                             platform::Event::Capture(result) => result,
+                            platform::Event::Direct(result, index) => {
+                                direct = Operation::ALL.get(index).copied();
+                                result
+                            }
+                            platform::Event::LastResult | platform::Event::Original => {
+                                if this.busy {
+                                    return;
+                                }
+                                let original = matches!(message, platform::Event::Original);
+                                let value = if original {
+                                    this.undo.as_ref().map(|u| u.source.text())
+                                } else {
+                                    this.last.as_deref()
+                                };
+                                let status = match value {
+                                    None => "Нет сохранённого текста",
+                                    Some(text) if copy_checked(text, cx).is_some() => {
+                                        "Текст скопирован"
+                                    }
+                                    Some(_) => "Не удалось скопировать текст",
+                                };
+                                tray::queue_notice("CommaDock", status);
+                                return;
+                            }
                             platform::Event::Ready => {
                                 platform::hide_popup(window);
-                                if std::env::args().any(|a| a == "--settings") {
+                                let prefs = cx.global::<Preferences>();
+                                if prefs.startup_notice && !this.test_hotkey {
+                                    tray::queue_notice(
+                                        "CommaDock",
+                                        &format!(
+                                            "Выделите текст и нажмите {}",
+                                            prefs.shortcut.label()
+                                        ),
+                                    );
+                                }
+                                if std::env::args().any(|a| a == "--settings")
+                                    || (!this.test_hotkey && !prefs.start_hidden)
+                                {
                                     settings::open(cx);
                                 }
                                 return;
@@ -209,7 +268,7 @@ impl Strip {
                         this.capture = None;
                         this.notice = None;
                         this.detail = None;
-                        this.fallback = None;
+                        this.collapse(window);
                         match message {
                             Ok(capture) => {
                                 // The hotkey capture is asynchronous: do not activate the popup
@@ -228,6 +287,9 @@ impl Strip {
                                 }
                                 this.capture = Some(capture);
                                 this.focus_operation(Operation::Correct, window, cx);
+                                if let Some(op) = direct {
+                                    this.start(op, window, cx);
+                                }
                             }
                             Err(err) => {
                                 this.notice = Some("Выдели текст в другом приложении".into());
@@ -252,8 +314,13 @@ impl Strip {
             generation: 0,
             notice: None,
             detail: None,
-            fallback: None,
-            models,
+            last: None,
+            undo: None,
+            cancelled: Arc::default(),
+            tools: false,
+            reviewing: false,
+            show_copy: false,
+            engine,
             preview,
             test_hotkey,
             _hotkey_task: task,
@@ -261,7 +328,10 @@ impl Strip {
         }
     }
     fn ready(&self) -> bool {
-        (self.capture.is_some() || self.preview) && self.notice.is_none() && !self.busy
+        (self.capture.is_some() || self.preview)
+            && self.notice.is_none()
+            && !self.busy
+            && !self.reviewing
     }
     fn focused_operation(&self, window: &Window) -> Operation {
         Operation::ALL
@@ -274,12 +344,36 @@ impl Strip {
         cx.notify();
     }
     fn navigate(&self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.ready() {
+        if self.ready() && !self.tools {
             self.focus_operation(self.focused_operation(window).step(forward), window, cx);
         } else if forward {
             window.focus_next(cx);
         } else {
             window.focus_prev(cx);
+        }
+    }
+    fn collapse(&mut self, window: &mut Window) {
+        self.tools = false;
+        self.reviewing = false;
+        self.show_copy = false;
+        window.resize(size(px(BAR_WIDTH), px(38.)));
+    }
+    fn open_tools(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.ready() && !self.tools {
+            self.tools = true;
+            self.focus.focus(window, cx);
+            self.expand(window);
+            cx.notify();
+        }
+    }
+    fn expand(&self, window: &mut Window) {
+        window.resize(if self.tools {
+            size(px(BAR_WIDTH), px(286.))
+        } else {
+            size(px(540.), px(350.))
+        });
+        if let Some(capture) = &self.capture {
+            let _ = platform::show_popup(window, capture.anchor());
         }
     }
     fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -288,7 +382,8 @@ impl Strip {
         self.capture = None;
         self.notice = None;
         self.detail = None;
-        self.fallback = None;
+        self.cancelled.store(true, Ordering::Release);
+        self.collapse(window);
         cx.notify();
         if self.preview {
             window.remove_window();
@@ -331,103 +426,154 @@ impl Strip {
                 self.capture.as_ref().is_some_and(|c| c.editable())
             );
         }
-        let capture = self.capture.clone();
-        let source = match &capture {
+        let source = match &self.capture {
             Some(c) => c.text().to_owned(),
             None if self.preview => "hello how are you today".to_owned(),
             None => return,
         };
-        let popup = match platform::popup_id(window) {
-            Ok(v) => v,
-            Err(e) => {
-                self.finish_notice("Не удалось определить окно", Some(e.to_string()), cx);
-                return;
-            }
-        };
+        self.collapse(window);
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
         self.busy = true;
-        // The action buttons disappear during work; keep Escape on the live root.
         self.focus.focus(window, cx);
         self.notice = Some(
             match op {
                 Operation::Correct => "Исправляю…",
                 Operation::Punctuation => "Расставляю знаки…",
                 Operation::Translate => "Перевожу…",
+                Operation::Tool(_) => "Обрабатываю…",
             }
             .into(),
         );
         self.detail = None;
-        self.fallback = None;
         cx.notify();
-        let models = self.models.clone();
-        let original = source.clone();
         let prefs = *cx.global::<Preferences>();
-        let job = cx.background_executor().spawn(async move {
-            transform(&models, op, &source, prefs.target).map_err(|e| e.to_string())
-        });
+        let job = self.engine.submit(op, source, prefs.target);
         cx.spawn_in(window, async move |this, cx| {
-            let result = job.await;
-            let clipboard_job = this.update_in(cx, |this, window, cx| {
+            let result = job
+                .recv()
+                .await
+                .unwrap_or_else(|_| Err("Движок недоступен".into()));
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.busy = false;
                 if this.generation != generation {
-                    this.busy = false;
                     cx.notify();
-                    return None;
+                    return;
                 }
                 let answer = match result {
                     Ok(answer) => answer,
                     Err(err) => {
                         this.finish_notice("Не удалось обработать", Some(err), cx);
-                        return None;
+                        return;
                     }
                 };
-                if answer == original {
+                if answer == this.source_text() {
                     this.flash_and_hide("Изменений нет", window, cx);
-                    return None;
+                    return;
                 }
-                if let Some(capture) = capture {
-                    // Do not write to the clipboard or move focus if the user left the operation.
-                    if !platform::context_matches(&capture, popup) {
-                        this.fallback = Some(answer);
-                        this.finish_notice("Фокус изменился · результат готов", None, cx);
-                        platform::hide_popup(window);
-                        return None;
-                    }
-                    if prefs.copy_only || !capture.editable() {
-                        cx.write_to_clipboard(ClipboardItem::new_string(answer.clone()));
-                        this.fallback = Some(answer);
-                        this.finish_notice(
-                            "Результат скопирован",
-                            if prefs.copy_only {
-                                None
-                            } else {
-                                Some("Исходный текст доступен только для чтения".into())
-                            },
-                            cx,
-                        );
-                        return None;
-                    }
-                    // Explicit toolbar selection authorizes applying to that selection, not another field.
-                    cx.write_to_clipboard(ClipboardItem::new_string(answer.clone()));
-                    let sequence = platform::clipboard_sequence();
-                    this.notice = Some("Заменяю…".into());
-                    this.fallback = Some(answer);
+                this.last = Some(answer.into());
+                if !this.in_context(window) {
+                    this.lost_focus(window, cx);
+                } else if prefs.preview_changes || this.preview {
+                    this.reviewing = true;
+                    this.notice = None;
+                    this.expand(window);
                     cx.notify();
-                    Some((capture, sequence))
                 } else {
-                    this.fallback = Some(answer.clone());
-                    cx.write_to_clipboard(ClipboardItem::new_string(answer));
-                    this.finish_notice("Тестовый результат скопирован", None, cx);
-                    None
+                    this.apply_result(false, window, cx);
                 }
             });
-            let Ok(Some((capture, sequence))) = clipboard_job else {
+        })
+        .detach();
+    }
+    fn source_text(&self) -> &str {
+        self.capture
+            .as_ref()
+            .map_or("hello how are you today", |c| c.text())
+    }
+    fn in_context(&self, window: &Window) -> bool {
+        self.preview
+            || self.capture.as_ref().is_some_and(|capture| {
+                platform::popup_id(window).is_ok_and(|id| platform::context_matches(capture, id))
+            })
+    }
+    fn lost_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.finish_notice("Фокус изменился", None, cx);
+        platform::hide_popup(window);
+        tray::queue_notice(
+            "Результат готов",
+            "Скопируйте последний результат через меню в трее.",
+        );
+    }
+    fn copy_last(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.collapse(window);
+        self.show_copy = true;
+        if self
+            .last
+            .as_deref()
+            .and_then(|s| copy_checked(s, cx))
+            .is_some()
+        {
+            self.finish_notice("Результат скопирован", None, cx);
+        } else {
+            self.finish_notice("Не скопировано · повторить", None, cx);
+        }
+    }
+    fn can_undo(&self) -> bool {
+        self.capture
+            .as_ref()
+            .zip(self.undo.as_ref())
+            .is_some_and(|(current, undo)| undo.matches(current))
+    }
+    fn apply_result(&mut self, undoing: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        if !self.in_context(window) {
+            self.lost_focus(window, cx);
+            return;
+        }
+        if undoing {
+            if !self.can_undo() {
+                self.collapse(window);
+                self.finish_notice("Выделение изменилось", None, cx);
                 return;
-            };
-            let source_context = capture.clone();
-            let job = cx.background_executor().spawn(async move {
-                platform::replace_selection(&capture, sequence, popup).map_err(|e| e.to_string())
-            });
+            }
+            self.last = self.undo.as_ref().map(|u| Arc::from(u.source.text()));
+        }
+        let Some(answer) = self.last.clone() else {
+            return;
+        };
+        let Some(capture) = self
+            .capture
+            .clone()
+            .filter(|c| c.editable() && !cx.global::<Preferences>().copy_only)
+        else {
+            self.copy_last(window, cx);
+            return;
+        };
+        self.collapse(window);
+        self.show_copy = true;
+        let Ok(popup) = platform::popup_id(window) else {
+            self.finish_notice("Не удалось определить окно", None, cx);
+            return;
+        };
+        let Some(sequence) = copy_checked(&answer, cx) else {
+            self.finish_notice("Не скопировано · повторить", None, cx);
+            return;
+        };
+        self.cancelled = Arc::default();
+        let cancelled = self.cancelled.clone();
+        self.busy = true;
+        self.notice = Some("Заменяю…".into());
+        self.focus.focus(window, cx);
+        cx.notify();
+        let generation = self.generation;
+        let job = cx.background_executor().spawn(async move {
+            platform::replace_selection(&capture, sequence, popup, &answer, &cancelled)
+                .map_err(|e| e.to_string())
+        });
+        cx.spawn_in(window, async move |this, cx| {
             let result = job.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.busy = false;
@@ -439,20 +585,37 @@ impl Strip {
                         if this.test_hotkey {
                             eprintln!("Test replacement sent");
                         }
-                        this.capture = None;
-                        this.notice = None;
-                        this.detail = None;
-                        this.fallback = None;
-                        platform::hide_popup(window);
+                        this.undo = if undoing {
+                            None
+                        } else {
+                            this.capture
+                                .take()
+                                .zip(this.last.clone())
+                                .map(|(source, result)| Undo {
+                                    source,
+                                    result,
+                                    sent: std::time::Instant::now(),
+                                })
+                        };
+                        this.dismiss(window, cx);
                     }
                     Err(e) => {
-                        this.finish_notice("Не вставлено · скопировано", Some(e), cx);
-                        if !platform::context_matches(&source_context, popup) {
+                        let status = if this
+                            .last
+                            .as_deref()
+                            .is_some_and(platform::clipboard_matches)
+                        {
+                            "Не вставлено · скопировано"
+                        } else {
+                            "Буфер изменился"
+                        };
+                        this.finish_notice(status, Some(e), cx);
+                        if !this.in_context(window) {
                             platform::hide_popup(window);
+                            tray::queue_notice("CommaDock", status);
                         }
                     }
                 }
-                cx.notify();
             });
         })
         .detach();
@@ -475,6 +638,7 @@ impl Strip {
                 .label(op.label()),
             Operation::Punctuation => button.label(op.label()),
             Operation::Translate => button.icon(op.icon()).label(op.label()),
+            Operation::Tool(_) => unreachable!("tools use a separate menu"),
         };
         button.on_click(cx.listener(move |this, _, w, cx| this.start(op, w, cx)))
     }
@@ -507,19 +671,149 @@ impl Render for Strip {
             .on_action(cx.listener(|this, _: &TranslateSelection, w, cx| {
                 this.start(Operation::Translate, w, cx)
             }))
+            .on_action(cx.listener(|this, _: &OpenTools, w, cx| this.open_tools(w, cx)))
+            .on_action(cx.listener(|this, _: &ConfirmReview, w, cx| {
+                if this.reviewing && this.focus.is_focused(w) {
+                    this.apply_result(false, w, cx);
+                } else {
+                    cx.propagate();
+                }
+            }))
             .on_action(cx.listener(|this, _: &HidePopup, w, cx| this.dismiss(w, cx)))
             .on_action(cx.listener(|_, _: &QuitProoflet, _, cx| {
                 if !tray::request(tray::EXIT) {
                     cx.quit()
                 }
             }))
-            .when(ready, |view| {
+            .when(self.tools, |view| {
+                view.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .p_2()
+                        .w_full()
+                        .children(Tool::ALL.into_iter().map(|tool| {
+                            Button::new(tool.label())
+                                .ghost()
+                                .label(tool.label())
+                                .on_click(cx.listener(move |this, _, w, cx| {
+                                    this.start(Operation::Tool(tool), w, cx)
+                                }))
+                        }))
+                        .child(
+                            Button::new("restore-original")
+                                .label("Отменить замену")
+                                .disabled(!self.can_undo() || cx.global::<Preferences>().copy_only)
+                                .tooltip("Выделите результат в исходном поле в течение пяти минут")
+                                .on_click(
+                                    cx.listener(|this, _, w, cx| this.apply_result(true, w, cx)),
+                                ),
+                        )
+                        .child(
+                            Button::new("back")
+                                .ghost()
+                                .label("Назад")
+                                .on_click(cx.listener(|this, _, w, cx| {
+                                    this.collapse(w);
+                                    this.focus_operation(Operation::Correct, w, cx);
+                                })),
+                        ),
+                )
+            })
+            .when(self.reviewing, |view| {
+                let editable = self.capture.as_ref().is_some_and(|c| c.editable());
+                let result = self.last.as_deref().unwrap_or_default();
+                let style = HighlightStyle {
+                    font_weight: Some(FontWeight::BOLD),
+                    background_color: Some(cx.theme().ring.opacity(0.15)),
+                    ..Default::default()
+                };
+                let highlighted = StyledText::new(result.to_owned()).with_highlights(
+                    changed_words(self.source_text(), result).map(|range| (range, style)),
+                );
+                view.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .size_full()
+                        .gap_2()
+                        .p_3()
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("Исходный текст"),
+                        )
+                        .child(
+                            div()
+                                .id("original")
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .child(self.source_text().to_owned()),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("Результат"),
+                        )
+                        .child(
+                            div()
+                                .id("result")
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .child(highlighted),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .gap_2()
+                                .when(editable, |row| {
+                                    row.child(
+                                        Button::new("apply").primary().label("Заменить").on_click(
+                                            cx.listener(|this, _, w, cx| {
+                                                this.apply_result(false, w, cx)
+                                            }),
+                                        ),
+                                    )
+                                })
+                                .child(
+                                    Button::new("review-copy").label("Копировать").on_click(
+                                        cx.listener(|this, _, w, cx| this.copy_last(w, cx)),
+                                    ),
+                                )
+                                .child(
+                                    Button::new("cancel")
+                                        .ghost()
+                                        .label("Отмена · Esc")
+                                        .on_click(
+                                            cx.listener(|this, _, w, cx| this.dismiss(w, cx)),
+                                        ),
+                                ),
+                        ),
+                )
+            })
+            .when(ready && !self.tools, |view| {
                 view.child(self.button(Operation::Correct, window, cx))
                     .child(self.button(Operation::Punctuation, window, cx))
                     .child(div().mx_1().h_4().w(px(1.)).bg(cx.theme().border))
                     .child(self.button(Operation::Translate, window, cx))
+                    .child(
+                        Button::new("tools")
+                            .small()
+                            .ghost()
+                            .label("…")
+                            .tooltip("Инструменты и отмена · Ctrl+4")
+                            .accessibility_label("Инструменты и отмена")
+                            .on_click(cx.listener(|this, _, w, cx| {
+                                this.open_tools(w, cx);
+                            })),
+                    )
             })
-            .when(!ready, |view| {
+            .when(!ready && !self.reviewing, |view| {
                 view.child(
                     div()
                         .flex_1()
@@ -556,23 +850,20 @@ impl Render for Strip {
                         .tooltip(self.detail.clone().unwrap_or_default()),
                 )
             })
-            .when(self.fallback.is_some() && !self.busy, |view| {
+            .when(self.show_copy && !self.busy, |view| {
                 view.child(
                     Button::new("copy-fallback")
                         .ghost()
                         .small()
                         .icon(icon(include_bytes!("../assets/copy.svg")))
                         .tooltip("Копировать результат")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            if let Some(text) = this.fallback.clone() {
-                                cx.write_to_clipboard(ClipboardItem::new_string(text));
-                            }
-                            this.dismiss(window, cx);
-                        })),
+                        .on_click(cx.listener(|this, _, window, cx| this.copy_last(window, cx))),
                 )
             })
-            .child(div().flex_1())
-            .when(!ready && !self.busy, |view| {
+            .when(!self.tools && !self.reviewing, |view| {
+                view.child(div().flex_1())
+            })
+            .when(!ready && !self.busy && !self.reviewing, |view| {
                 view.child(
                     Button::new("settings")
                         .ghost()
@@ -582,14 +873,16 @@ impl Render for Strip {
                         .on_click(cx.listener(|_, _, _, cx| settings::open(cx))),
                 )
             })
-            .child(
-                Button::new("hide")
-                    .ghost()
-                    .small()
-                    .icon(icon(include_bytes!("../assets/x.svg")))
-                    .tooltip("Скрыть · Esc")
-                    .on_click(cx.listener(|this, _, w, cx| this.dismiss(w, cx))),
-            )
+            .when(!self.tools && !self.reviewing, |view| {
+                view.child(
+                    Button::new("hide")
+                        .ghost()
+                        .small()
+                        .icon(icon(include_bytes!("../assets/x.svg")))
+                        .tooltip("Скрыть · Esc")
+                        .on_click(cx.listener(|this, _, w, cx| this.dismiss(w, cx))),
+                )
+            })
     }
 }
 fn main() {
@@ -634,10 +927,12 @@ fn main() {
             KeyBinding::new("shift-tab", PreviousOperation, Some("Prooflet")),
             KeyBinding::new("right", NextOperation, Some("Prooflet")),
             KeyBinding::new("tab", NextOperation, Some("Prooflet")),
+            KeyBinding::new("ctrl-4", OpenTools, Some("Prooflet")),
+            KeyBinding::new("enter", ConfirmReview, Some("Prooflet")),
             KeyBinding::new("escape", HidePopup, Some("Prooflet")),
             KeyBinding::new("ctrl-shift-q", QuitProoflet, Some("Prooflet")),
         ]);
-        let bounds = Bounds::centered(None, size(px(318.), px(38.)), cx);
+        let bounds = Bounds::centered(None, size(px(BAR_WIDTH), px(38.)), cx);
         open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -645,7 +940,7 @@ fn main() {
                 kind: WindowKind::PopUp,
                 is_resizable: false,
                 is_minimizable: false,
-                window_min_size: Some(size(px(318.), px(38.))),
+                window_min_size: Some(size(px(BAR_WIDTH), px(38.))),
                 ..Default::default()
             },
             cx,
@@ -698,6 +993,27 @@ fn self_test() -> anyhow::Result<()> {
 mod keyboard_tests {
     use super::Operation;
 
+    #[test]
+    fn review_highlights_utf8_word_positions() {
+        let result = "Да, да\nда!";
+        let changes: Vec<_> = super::changed_words("да да да", result)
+            .map(|r| &result[r])
+            .collect();
+        assert_eq!(changes, ["Да,", "да!"]);
+    }
+
+    #[test]
+    fn undo_requires_fresh_exact_editable_selection() {
+        use std::time::Duration;
+        let allowed = |seconds, same, editable, text| {
+            super::undo_allowed(Duration::from_secs(seconds), same, editable, text, "Текст.")
+        };
+        assert!(allowed(299, true, true, "Текст."));
+        assert!(!allowed(300, true, true, "Текст."));
+        assert!(!allowed(1, false, true, "Текст."));
+        assert!(!allowed(1, true, false, "Текст."));
+        assert!(!allowed(1, true, true, "Текст"));
+    }
     #[test]
     fn operation_navigation_wraps_both_directions() {
         for (index, operation) in Operation::ALL.into_iter().enumerate() {

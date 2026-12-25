@@ -165,6 +165,54 @@ pub fn updates_dir() -> PathBuf {
     crate::preferences::dir().join("updates")
 }
 
+const INSTALLER_PREFIX: &str = "CommaDock-Setup-";
+const INSTALLER_SUFFIX: &str = "-x64.exe";
+
+/// Strict release installer name (`CommaDock-Setup-X.Y.Z-x64.exe[.part]`) -> version.
+fn installer_file_version(name: &str) -> Option<Version> {
+    let name = name.strip_suffix(".part").unwrap_or(name);
+    name.strip_prefix(INSTALLER_PREFIX)?
+        .strip_suffix(INSTALLER_SUFFIX)
+        .and_then(Version::parse)
+}
+
+/// Removes only old, strictly named CommaDock installers after an installed copy
+/// was updated. When the running copy is portable or the directory is unreadable,
+/// nothing is touched.
+pub fn cleanup_old_installers() {
+    if installed_dir().is_none() {
+        return;
+    }
+    let _ = cleanup_in(&updates_dir(), Version::current(), true);
+}
+
+fn cleanup_in(dir: &Path, current: Version, installed: bool) -> Result<usize> {
+    if !installed {
+        return Ok(0);
+    }
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e.into()),
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let Some(version) = installer_file_version(&name) else {
+            continue;
+        };
+        if version < current
+            && entry.file_type().is_ok_and(|t| t.is_file())
+            && std::fs::remove_file(entry.path()).is_ok()
+        {
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
 /// Download the installer into the update directory, verify size and SHA-256,
 /// and only then publish it under its final name.
 pub fn download(update: &Update, dir: &Path) -> Result<PathBuf> {
@@ -701,6 +749,43 @@ mod tests {
         assert_eq!(sha256_file(&path).unwrap(), update.sha256);
         // A previously verified file is reused instead of downloaded again.
         assert_eq!(download(&update, &dir).unwrap(), path);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cleanup_removes_only_old_strictly_named_installers() {
+        let dir =
+            std::env::temp_dir().join(format!("commadock-cleanup-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let files = [
+            "CommaDock-Setup-0.2.0-x64.exe",
+            "CommaDock-Setup-0.2.0-x64.exe.part",
+            "CommaDock-Setup-0.3.0-x64.exe",
+            "CommaDock-Setup-0.3.0-x64.exe.part",
+            "CommaDock-Setup-9.9.9-x64.exe",
+            "CommaDock-Setup-0.2.0-x64.exe.bak",
+            "notes.txt",
+        ];
+        for name in files {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        std::fs::create_dir(dir.join("CommaDock-Setup-0.1.0-x64.exe")).unwrap();
+        assert_eq!(cleanup_in(&dir, Version(0, 3, 0), false).unwrap(), 0);
+        assert!(dir.join("CommaDock-Setup-0.2.0-x64.exe").exists());
+        assert_eq!(cleanup_in(&dir, Version(0, 3, 0), true).unwrap(), 2);
+        assert!(!dir.join("CommaDock-Setup-0.2.0-x64.exe").exists());
+        assert!(!dir.join("CommaDock-Setup-0.2.0-x64.exe.part").exists());
+        for kept in [
+            "CommaDock-Setup-0.3.0-x64.exe",
+            "CommaDock-Setup-0.3.0-x64.exe.part",
+            "CommaDock-Setup-9.9.9-x64.exe",
+            "CommaDock-Setup-0.2.0-x64.exe.bak",
+            "notes.txt",
+            "CommaDock-Setup-0.1.0-x64.exe",
+        ] {
+            assert!(dir.join(kept).exists(), "must keep {kept}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

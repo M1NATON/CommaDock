@@ -1,6 +1,6 @@
 [package]
 name = "prooflet"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 license = "MIT"
 [dependencies]
@@ -12,7 +12,7 @@ sha2 = "0.11"
 gpui-kit = { version = "=1.0.0", default-features = false, features = ["gpui-pre", "component", "assets"] }
 [target.'cfg(windows)'.dependencies]
 raw-window-handle = "0.6"
-windows = { version = "=0.62.2", features = ["Win32_Foundation", "Win32_Globalization", "Win32_System_Com", "Win32_UI_Accessibility", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi", "Win32_System_Ole", "Win32_System_DataExchange", "Win32_System_Variant", "Win32_UI_Shell", "Win32_System_Threading", "Win32_Security", "Win32_Networking_WinHttp"] }
+windows = { version = "=0.62.2", features = ["Win32_Foundation", "Win32_Globalization", "Win32_System_Com", "Win32_UI_Accessibility", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi", "Win32_System_Ole", "Win32_System_DataExchange", "Win32_System_Variant", "Win32_UI_Shell", "Win32_System_Threading", "Win32_System_ProcessStatus", "Win32_System_Memory", "Win32_Security", "Win32_Networking_WinHttp"] }
 [profile.dev]
 debug=0
 incremental=false

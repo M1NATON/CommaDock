@@ -19,7 +19,7 @@ The standalone local x64 installer, exact source archive inside the payload, and
 Close every CommaDock instance, ensure no previous installation exists, then run:
 
 ```powershell
-.\scripts\smoke-installer.ps1 -InstallerPath '.\dist\CommaDock-Setup-0.3.0-x64.exe'
+.\scripts\smoke-installer.ps1 -InstallerPath '.\dist\CommaDock-Setup-0.4.0-x64.exe'
 ```
 
 This installs into a unique test directory, validates the installation registration and every payload hash, runs the installed executable's actual model self-test without environment overrides, then uninstalls. Logs remain under `dist/smoke-*`. It refuses to modify an existing installation. This test is not a clean-VM compatibility guarantee or proof of arbitrary app UIA coverage.

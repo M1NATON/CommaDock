@@ -6,7 +6,7 @@ mod win {
     use anyhow::{Context, Result, ensure};
     use windows::{
         Win32::{
-            Foundation::{HWND, POINT, RECT, S_OK},
+            Foundation::{CloseHandle, HGLOBAL, HWND, POINT, RECT, S_OK},
             Globalization::{
                 CORRECTIVE_ACTION_GET_SUGGESTIONS, CORRECTIVE_ACTION_REPLACE, ISpellCheckerFactory,
                 SpellCheckerFactory,
@@ -19,10 +19,17 @@ mod win {
                     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
                     CoTaskMemFree, CoUninitialize, SAFEARRAY,
                 },
-                DataExchange::GetClipboardSequenceNumber,
+                DataExchange::{
+                    CloseClipboard, GetClipboardData, GetClipboardSequenceNumber, OpenClipboard,
+                },
+                Memory::{GlobalLock, GlobalSize, GlobalUnlock},
                 Ole::{
-                    SafeArrayAccessData, SafeArrayDestroy, SafeArrayGetLBound, SafeArrayGetUBound,
-                    SafeArrayUnaccessData,
+                    CF_UNICODETEXT, SafeArrayAccessData, SafeArrayDestroy, SafeArrayGetLBound,
+                    SafeArrayGetUBound, SafeArrayUnaccessData,
+                },
+                Threading::{
+                    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+                    QueryFullProcessImageNameW,
                 },
                 Variant::{VT_BOOL, VariantClear},
             },
@@ -69,11 +76,40 @@ mod win {
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain([0]).collect()
     }
+    #[cfg(test)]
+    fn utf16_offset(text: &str, byte: usize) -> usize {
+        text[..byte].encode_utf16().count()
+    }
+    fn protected_utf16(text: &str) -> Vec<(usize, usize)> {
+        let (mut byte, mut units) = (0, 0);
+        prooflet_core::protected_ranges(text)
+            .into_iter()
+            .map(|r| {
+                let a = units + text[byte..r.start].encode_utf16().count();
+                units = a + text[r.clone()].encode_utf16().count();
+                byte = r.end;
+                (a, units)
+            })
+            .collect()
+    }
+    fn is_protected_utf16(a: usize, b: usize, protected: &[(usize, usize)]) -> bool {
+        protected.iter().any(|&(p, q)| a < q && p < b)
+    }
+    fn is_exception(word: &str, exceptions: &[String]) -> bool {
+        let lower = word.to_lowercase();
+        exceptions.iter().any(|e| e == &lower)
+    }
     pub fn spelling(text: &str) -> Result<String> {
         ensure!(
             text.len() <= prooflet_core::MAX_INPUT && !text.contains('\0'),
             "Недопустимый размер текста"
         );
+        let protected = protected_utf16(text);
+        let exceptions: Vec<String> = crate::preferences::word_exceptions()
+            .into_iter()
+            .map(|w| w.trim().to_lowercase())
+            .filter(|w| !w.is_empty())
+            .collect();
         let _com = Com::init()?;
         let lang = match prooflet_core::Direction::from_text(text) {
             prooflet_core::Direction::RuEn => "ru-RU",
@@ -104,7 +140,10 @@ mod win {
                     continue;
                 }
                 let word = String::from_utf16(&chars[a..b])?;
-                if word.chars().any(|c| !c.is_alphabetic()) {
+                if word.chars().any(|c| !c.is_alphabetic())
+                    || is_protected_utf16(a, b, &protected)
+                    || is_exception(&word, &exceptions)
+                {
                     continue;
                 }
                 let action = e.CorrectiveAction()?;
@@ -244,10 +283,9 @@ mod win {
             }
             if let Ok(v) =
                 field.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                && let Ok(ro) = v.CurrentIsReadOnly()
             {
-                if let Ok(ro) = v.CurrentIsReadOnly() {
-                    readonly_value = Some(ro.as_bool());
-                }
+                readonly_value = Some(ro.as_bool());
             }
             let editable = !matches!(readonly_attr, Some(true))
                 && !matches!(readonly_value, Some(true))
@@ -261,20 +299,20 @@ mod win {
                 "Нет выделенного текста или фрагмент слишком большой"
             );
             let mut anchor = cursor_anchor();
-            if let Ok(raw) = range.GetBoundingRectangles() {
-                if let Ok(rects) = array::<f64>(raw, 4096) {
-                    for r in rects.chunks_exact(4).rev() {
-                        if r.iter().all(|n| n.is_finite() && n.abs() < 100_000.0)
-                            && r[2] > 0.0
-                            && r[3] > 0.0
-                        {
-                            anchor = Anchor {
-                                x: r[0].round() as i32,
-                                top: r[1].round() as i32,
-                                bottom: (r[1] + r[3]).round() as i32,
-                            };
-                            break;
-                        }
+            if let Ok(raw) = range.GetBoundingRectangles()
+                && let Ok(rects) = array::<f64>(raw, 4096)
+            {
+                for r in rects.as_chunks::<4>().0.iter().rev() {
+                    if r.iter().all(|n| n.is_finite() && n.abs() < 100_000.0)
+                        && r[2] > 0.0
+                        && r[3] > 0.0
+                    {
+                        anchor = Anchor {
+                            x: r[0].round() as i32,
+                            top: r[1].round() as i32,
+                            bottom: (r[1] + r[3]).round() as i32,
+                        };
+                        break;
                     }
                 }
             }
@@ -329,11 +367,11 @@ mod win {
                             continue;
                         }
                         let ty = child.CurrentControlType()?;
-                        if ty == UIA_EditControlTypeId || ty == UIA_DocumentControlTypeId {
-                            if let Ok(capture) = capture_element(&child, hwnd, pid) {
-                                ensure!(found.is_none(), "Неоднозначное выделение");
-                                found = Some(capture);
-                            }
+                        if (ty == UIA_EditControlTypeId || ty == UIA_DocumentControlTypeId)
+                            && let Ok(capture) = capture_element(&child, hwnd, pid)
+                        {
+                            ensure!(found.is_none(), "Неоднозначное выделение");
+                            found = Some(capture);
                         }
                         next.push(child);
                     }
@@ -344,10 +382,46 @@ mod win {
         }
     }
 
+    fn process_name(pid: u32) -> Option<String> {
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+            let mut buf = [0u16; 1024];
+            let mut len = buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(
+                handle,
+                PROCESS_NAME_WIN32,
+                PWSTR(buf.as_mut_ptr()),
+                &mut len,
+            )
+            .is_ok();
+            let _ = CloseHandle(handle);
+            ok.then(|| String::from_utf16_lossy(&buf[..len as usize]))
+        }
+    }
     unsafe fn selected() -> Result<Capture> {
         unsafe {
             let hwnd = GetForegroundWindow();
             ensure!(!hwnd.0.is_null(), "Не найдено активное окно");
+            // Exclusions are checked before any UI Automation read of the selection.
+            let excluded = crate::preferences::excluded_apps()?;
+            if !excluded.is_empty() {
+                let mut fg_pid = 0;
+                GetWindowThreadProcessId(hwnd, Some(&mut fg_pid));
+                let path =
+                    process_name(fg_pid).context("Не удалось проверить исключения приложений")?;
+                {
+                    let name = std::path::Path::new(&path)
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_lowercase())
+                        .unwrap_or_default();
+                    ensure!(
+                        !excluded
+                            .iter()
+                            .any(|e| e.trim().eq_ignore_ascii_case(&name)),
+                        "Приложение исключено из обработки"
+                    );
+                }
+            }
             let automation: IUIAutomation =
                 CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
             let focused = automation.GetFocusedElement()?;
@@ -477,13 +551,57 @@ mod win {
     pub(crate) fn clipboard_sequence() -> u32 {
         unsafe { GetClipboardSequenceNumber() }
     }
+    /// Reads the current CF_UNICODETEXT clipboard and compares it exactly.
+    pub(crate) fn clipboard_matches(expected: &str) -> bool {
+        unsafe {
+            let mut opened = false;
+            for _ in 0..5 {
+                if OpenClipboard(None).is_ok() {
+                    opened = true;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            if !opened {
+                return false;
+            }
+            let result = (|| -> Result<bool> {
+                let handle = GetClipboardData(CF_UNICODETEXT.0 as u32)?;
+                let global = HGLOBAL(handle.0);
+                let size = GlobalSize(global);
+                ensure!(
+                    (2..=4 * 1024 * 1024).contains(&size),
+                    "Неверный размер буфера"
+                );
+                let ptr = GlobalLock(global) as *const u16;
+                ensure!(!ptr.is_null(), "Буфер обмена недоступен");
+                let units = std::slice::from_raw_parts(ptr, size / 2);
+                let matches = units
+                    .iter()
+                    .position(|&c| c == 0)
+                    .is_some_and(|end| units[..end].iter().copied().eq(expected.encode_utf16()));
+                let _ = GlobalUnlock(global);
+                Ok(matches)
+            })();
+            let _ = CloseClipboard();
+            result.unwrap_or(false)
+        }
+    }
+    pub(crate) fn same_field(a: &Capture, b: &Capture) -> bool {
+        a.hwnd == b.hwnd && a.pid == b.pid && a.field_id == b.field_id
+    }
     /// User-triggered paste only, with foreground, process, runtime-id, selected
     /// text and clipboard sequence checked again before sending Ctrl+V.
     pub(crate) fn replace_selection(
         capture: &Capture,
         clipboard_seq: u32,
         popup: isize,
+        expected: &str,
+        cancelled: &std::sync::atomic::AtomicBool,
     ) -> Result<()> {
+        use std::sync::atomic::Ordering;
+        let stopped = || cancelled.load(Ordering::Acquire);
+        ensure!(!stopped(), "Замена отменена");
         let _com = Com::init()?;
         unsafe {
             let original = HWND(capture.hwnd as *mut std::ffi::c_void);
@@ -508,6 +626,7 @@ mod win {
             // With keyboard activation, especially Enter, never restore the
             // source while the triggering key is held: it could submit a chat.
             for _ in 0..15 {
+                ensure!(!stopped(), "Замена отменена");
                 ensure!(
                     context_matches(capture, popup),
                     "Фокус перешёл в другое приложение"
@@ -520,6 +639,7 @@ mod win {
                 }
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
+            ensure!(!stopped(), "Замена отменена");
             ensure!(
                 activating_keys
                     .iter()
@@ -555,6 +675,7 @@ mod win {
                 // Never send input unless the exact target is foreground; do not
                 // switch again. Any user activity during transition cancels paste.
                 for _ in 0..15 {
+                    ensure!(!stopped(), "Замена отменена");
                     ensure!(
                         last_input()? == input_stamp,
                         "Пользователь изменил фокус или ввод"
@@ -574,6 +695,7 @@ mod win {
             // element right after foreground activation. Bounded recheck only
             // while our exact source is foreground, never switch again.
             for attempt in 0..5 {
+                ensure!(!stopped(), "Замена отменена");
                 ensure!(
                     last_input()? == input_stamp,
                     "Ввод изменился; ничего не вставлено"
@@ -586,16 +708,14 @@ mod win {
                     GetClipboardSequenceNumber() == clipboard_seq,
                     "Буфер обмена изменился"
                 );
-                if let Ok(fresh) = selected() {
-                    if fresh.hwnd == capture.hwnd
-                        && fresh.pid == capture.pid
-                        && fresh.field_id == capture.field_id
-                        && fresh.text == capture.text
-                        && fresh.editable
-                    {
-                        verified = true;
-                        break;
-                    }
+                if let Ok(fresh) = selected()
+                    && same_field(capture, &fresh)
+                    && fresh.text == capture.text
+                    && fresh.editable
+                    && clipboard_matches(expected)
+                {
+                    verified = true;
+                    break;
                 }
                 if attempt < 4 {
                     std::thread::sleep(std::time::Duration::from_millis(20))
@@ -606,9 +726,12 @@ mod win {
                 "Исходное выделение изменилось; ничего не вставлено"
             );
             ensure!(
-                GetForegroundWindow() == original && GetClipboardSequenceNumber() == clipboard_seq,
+                GetForegroundWindow() == original
+                    && GetClipboardSequenceNumber() == clipboard_seq
+                    && clipboard_matches(expected),
                 "Фокус или буфер обмена изменился; ничего не вставлено"
             );
+            ensure!(!stopped(), "Замена отменена");
             ensure!(
                 activating_keys
                     .iter()
@@ -631,10 +754,33 @@ mod win {
                     },
                 },
             };
-            ensure!(GetForegroundWindow() == original, "Фокус изменился");
+            let mut checked = false;
+            for attempt in 0..3 {
+                ensure!(!stopped(), "Замена отменена");
+                ensure!(GetForegroundWindow() == original, "Фокус изменился");
+                ensure!(
+                    last_input()? == input_stamp,
+                    "Ввод изменился; ничего не вставлено"
+                );
+                ensure!(
+                    GetClipboardSequenceNumber() == clipboard_seq && clipboard_matches(expected),
+                    "Буфер обмена изменился; ничего не вставлено"
+                );
+                if let Ok(fresh) = selected()
+                    && same_field(capture, &fresh)
+                    && fresh.text == capture.text
+                    && fresh.editable
+                {
+                    checked = true;
+                    break;
+                }
+                if attempt < 2 {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+            }
             ensure!(
-                last_input()? == input_stamp,
-                "Ввод изменился; ничего не вставлено"
+                checked,
+                "Исходное выделение изменилось; ничего не вставлено"
             );
             let sent = SendInput(
                 &[
@@ -654,6 +800,182 @@ mod win {
             ensure!(sent == 4, "Windows не приняла команду вставки");
             Ok(())
         }
+    }
+    pub enum Event {
+        Capture(Result<Capture, String>),
+        Direct(Result<Capture, String>, usize),
+        LastResult,
+        Original,
+        Ready,
+        OpenSettings,
+        Exit,
+        Error(String),
+    }
+    pub fn hotkeys(
+        tx: async_channel::Sender<Event>,
+        test: bool,
+        shortcut: crate::preferences::Shortcut,
+    ) {
+        use crate::preferences::Shortcut;
+        use windows::Win32::UI::{
+            Input::KeyboardAndMouse::MOD_CONTROL,
+            WindowsAndMessaging::{
+                DispatchMessageW, TranslateMessage, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP,
+            },
+        };
+        std::thread::spawn(move || {
+            let _com = match Com::init() {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = tx.send_blocking(Event::Error(e.to_string()));
+                    return;
+                }
+            };
+            unsafe {
+                let shortcut = if test { Shortcut::AltQ } else { shortcut };
+                let modifiers = match shortcut {
+                    Shortcut::AltQ => MOD_ALT,
+                    Shortcut::CtrlAltQ => MOD_CONTROL | MOD_ALT,
+                    Shortcut::AltShiftQ => MOD_ALT | MOD_SHIFT,
+                } | MOD_NOREPEAT;
+                let registered = match RegisterHotKey(None, 1, modifiers, b'Q' as u32) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        let _ = tx.send_blocking(Event::Error(format!(
+                            "{} занята: {e}",
+                            shortcut.label()
+                        )));
+                        false
+                    }
+                };
+                let mut conflicts = Vec::new();
+                let mut direct = [false; 3];
+                if !test && crate::preferences::Preferences::load().direct_keys {
+                    for (index, key) in (b'1'..=b'3').enumerate() {
+                        match RegisterHotKey(
+                            None,
+                            (index + 2) as i32,
+                            MOD_ALT | MOD_SHIFT | MOD_NOREPEAT,
+                            key as u32,
+                        ) {
+                            Ok(()) => direct[index] = true,
+                            Err(e) => {
+                                conflicts.push(format!("Alt+Shift+{} занята: {e}", index + 1));
+                            }
+                        }
+                    }
+                }
+                let tray = if test {
+                    None
+                } else {
+                    match crate::tray::Tray::create(shortcut) {
+                        Ok(t) => {
+                            eprintln!("CommaDock tray registered");
+                            if registered {
+                                let _ = tx.send_blocking(Event::Ready);
+                            }
+                            if !conflicts.is_empty() {
+                                crate::tray::queue_notice(
+                                    "Конфликт горячих клавиш",
+                                    &conflicts.join("\n"),
+                                );
+                            }
+                            Some(t)
+                        }
+                        Err(e) => {
+                            let _ = tx.send_blocking(Event::Error(e.to_string()));
+                            None
+                        }
+                    }
+                };
+                let mut msg = MSG::default();
+                while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+                    match msg.message {
+                        WM_HOTKEY if msg.wParam.0 == 1 && registered => {
+                            if tx
+                                .send_blocking(Event::Capture(
+                                    selected().map_err(|e| e.to_string()),
+                                ))
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        WM_HOTKEY
+                            if (2..=4).contains(&msg.wParam.0) && direct[msg.wParam.0 - 2] =>
+                        {
+                            let index = msg.wParam.0 - 2;
+                            if tx
+                                .send_blocking(Event::Direct(
+                                    selected().map_err(|e| e.to_string()),
+                                    index,
+                                ))
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        crate::tray::CALLBACK | crate::tray::FORWARD => {
+                            if let Some(tray) = &tray {
+                                match msg.lParam.0 as u32 {
+                                    WM_LBUTTONDBLCLK | WM_LBUTTONUP => {
+                                        let _ = tx.send_blocking(Event::OpenSettings);
+                                    }
+                                    WM_RBUTTONUP => match tray.menu() {
+                                        Some(crate::tray::MenuCommand::Settings) => {
+                                            let _ = tx.send_blocking(Event::OpenSettings);
+                                        }
+                                        Some(crate::tray::MenuCommand::LastResult) => {
+                                            let _ = tx.send_blocking(Event::LastResult);
+                                        }
+                                        Some(crate::tray::MenuCommand::Original) => {
+                                            let _ = tx.send_blocking(Event::Original);
+                                        }
+                                        Some(crate::tray::MenuCommand::CheckUpdate) => {
+                                            // Network work never runs on the hotkey thread.
+                                            std::thread::spawn(crate::update::manual_check);
+                                        }
+                                        Some(crate::tray::MenuCommand::Exit) => break,
+                                        None => {}
+                                    },
+                                    _ => {}
+                                }
+                            }
+                        }
+                        crate::tray::OPEN_SETTINGS => {
+                            let _ = tx.send_blocking(Event::OpenSettings);
+                        }
+                        crate::tray::NOTIFY => {
+                            if let Some(tray) = &tray
+                                && let Some((title, text)) = crate::tray::take_notice()
+                            {
+                                tray.notify(&title, &text);
+                            }
+                        }
+                        crate::tray::EXIT => break,
+                        crate::tray::RESTORE => {
+                            if let Some(t) = &tray {
+                                let _ = t.add();
+                            }
+                        }
+                        _ => {
+                            let _ = TranslateMessage(&msg);
+                            DispatchMessageW(&msg);
+                        }
+                    }
+                }
+                if registered {
+                    let _ = UnregisterHotKey(None, 1);
+                }
+                for (index, active) in direct.into_iter().enumerate() {
+                    if active {
+                        let _ = UnregisterHotKey(None, (index + 2) as i32);
+                    }
+                }
+                drop(tray);
+                let _ = tx.send_blocking(Event::Exit);
+            }
+        });
     }
     #[cfg(test)]
     mod tests {
@@ -711,137 +1033,59 @@ mod win {
                 (-464, 108)
             );
         }
-    }
-    pub enum Event {
-        Capture(Result<Capture, String>),
-        Ready,
-        OpenSettings,
-        Exit,
-        Error(String),
-    }
-    pub fn hotkeys(
-        tx: async_channel::Sender<Event>,
-        test: bool,
-        shortcut: crate::preferences::Shortcut,
-    ) {
-        use crate::preferences::Shortcut;
-        use windows::Win32::UI::{
-            Input::KeyboardAndMouse::MOD_CONTROL,
-            WindowsAndMessaging::{
-                DispatchMessageW, TranslateMessage, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP,
-            },
-        };
-        std::thread::spawn(move || {
-            let _com = match Com::init() {
-                Ok(v) => v,
-                Err(e) => {
-                    let _ = tx.send_blocking(Event::Error(e.to_string()));
-                    return;
-                }
-            };
-            unsafe {
-                let shortcut = if test { Shortcut::AltQ } else { shortcut };
-                let modifiers = match shortcut {
-                    Shortcut::AltQ => MOD_ALT,
-                    Shortcut::CtrlAltQ => MOD_CONTROL | MOD_ALT,
-                    Shortcut::AltShiftQ => MOD_ALT | MOD_SHIFT,
-                } | MOD_NOREPEAT;
-                let registered = match RegisterHotKey(None, 1, modifiers, b'Q' as u32) {
-                    Ok(()) => true,
-                    Err(e) => {
-                        let _ = tx.send_blocking(Event::Error(format!(
-                            "{} занята: {e}",
-                            shortcut.label()
-                        )));
-                        false
-                    }
-                };
-                let tray = if test {
-                    None
-                } else {
-                    match crate::tray::Tray::create(shortcut) {
-                        Ok(t) => {
-                            eprintln!("CommaDock tray registered");
-                            if registered {
-                                let _ = tx.send_blocking(Event::Ready);
-                            }
-                            Some(t)
-                        }
-                        Err(e) => {
-                            let _ = tx.send_blocking(Event::Error(e.to_string()));
-                            None
-                        }
-                    }
-                };
-                let mut msg = MSG::default();
-                while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
-                    match msg.message {
-                        WM_HOTKEY if msg.wParam.0 == 1 && registered => {
-                            if tx
-                                .send_blocking(Event::Capture(
-                                    selected().map_err(|e| e.to_string()),
-                                ))
-                                .is_err()
-                            {
-                                break;
-                            }
-                        }
-                        crate::tray::CALLBACK | crate::tray::FORWARD => {
-                            if let Some(tray) = &tray {
-                                match msg.lParam.0 as u32 {
-                                    WM_LBUTTONDBLCLK | WM_LBUTTONUP => {
-                                        let _ = tx.send_blocking(Event::OpenSettings);
-                                    }
-                                    WM_RBUTTONUP => match tray.menu() {
-                                        Some(crate::tray::MenuCommand::Settings) => {
-                                            let _ = tx.send_blocking(Event::OpenSettings);
-                                        }
-                                        Some(crate::tray::MenuCommand::CheckUpdate) => {
-                                            // Network work never runs on the hotkey thread.
-                                            std::thread::spawn(crate::update::manual_check);
-                                        }
-                                        Some(crate::tray::MenuCommand::Exit) => break,
-                                        None => {}
-                                    },
-                                    _ => {}
-                                }
-                            }
-                        }
-                        crate::tray::OPEN_SETTINGS => {
-                            let _ = tx.send_blocking(Event::OpenSettings);
-                        }
-                        crate::tray::NOTIFY => {
-                            if let Some(tray) = &tray {
-                                if let Some((title, text)) = crate::tray::take_notice() {
-                                    tray.notify(&title, &text);
-                                }
-                            }
-                        }
-                        crate::tray::EXIT => break,
-                        crate::tray::RESTORE => {
-                            if let Some(t) = &tray {
-                                let _ = t.add();
-                            }
-                        }
-                        _ => {
-                            let _ = TranslateMessage(&msg);
-                            DispatchMessageW(&msg);
-                        }
-                    }
-                }
-                if registered {
-                    let _ = UnregisterHotKey(None, 1);
-                }
-                drop(tray);
-                let _ = tx.send_blocking(Event::Exit);
+        fn capture(hwnd: isize, pid: i32, field_id: Vec<i32>) -> Capture {
+            Capture {
+                text: "selected".into(),
+                anchor: Anchor {
+                    x: 0,
+                    bottom: 0,
+                    top: 0,
+                },
+                hwnd,
+                pid,
+                field_id,
+                editable: true,
             }
-        });
+        }
+        #[test]
+        fn same_field_requires_window_process_and_runtime_id() {
+            let base = capture(10, 20, vec![7, 8]);
+            assert!(same_field(&base, &capture(10, 20, vec![7, 8])));
+            assert!(!same_field(&base, &capture(11, 20, vec![7, 8])));
+            assert!(!same_field(&base, &capture(10, 21, vec![7, 8])));
+            assert!(!same_field(&base, &capture(10, 20, vec![7, 9])));
+            assert!(!same_field(&base, &capture(10, 20, vec![7])));
+        }
+        #[test]
+        fn protected_ranges_use_utf16_code_units() {
+            let text = "😀 https://x.test/a и `code()` конец";
+            let ranges = prooflet_core::protected_ranges(text);
+            assert!(!ranges.is_empty());
+            let utf = protected_utf16(text);
+            assert_eq!(utf.len(), ranges.len());
+            for (r, &(a, b)) in ranges.iter().zip(&utf) {
+                assert!(a < b);
+                assert_eq!(utf16_offset(text, r.start), a);
+                assert_eq!(utf16_offset(text, r.end), b);
+                assert!(is_protected_utf16(a, b, &utf));
+            }
+            assert!(!is_protected_utf16(0, 2, &utf));
+        }
+        #[test]
+        fn exceptions_match_whole_word_case_insensitively() {
+            let exceptions = vec!["windows".to_string(), "ёлка".to_string()];
+            assert!(is_exception("Windows", &exceptions));
+            assert!(is_exception("WINDOWS", &exceptions));
+            assert!(is_exception("ЁЛКА", &exceptions));
+            assert!(!is_exception("Window", &exceptions));
+            assert!(!is_exception("windows ", &exceptions));
+        }
     }
 }
 #[cfg(windows)]
 pub(crate) use win::{
-    Capture, Event, clipboard_sequence, context_matches, cursor_anchor, hide_popup, hotkeys,
-    popup_id, replace_selection, show_popup, spelling,
+    Capture, Event, clipboard_matches, clipboard_sequence, context_matches, cursor_anchor,
+    hide_popup, hotkeys, popup_id, replace_selection, same_field, show_popup, spelling,
 };
 #[cfg(not(windows))]
 pub fn spelling(_: &str) -> Result<String> {

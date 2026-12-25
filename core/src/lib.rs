@@ -1,8 +1,11 @@
 //! Offline text operations, deliberately independent of the UI.
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use ort::{session::Session, value::Tensor};
 use std::path::Path;
 use tokenizers::Tokenizer;
+
+mod text;
+pub use text::{model_lines, paragraphs, protected_ranges};
 
 pub const MAX_INPUT: usize = 32_000;
 
@@ -69,156 +72,182 @@ impl Punctuator {
         Ok(Self { model, tokenizer })
     }
     /// Adds punctuation/case without deleting existing punctuation or normalizing whitespace.
-    /// It is intentionally conservative about non-prose, existing names, and long chunks.
+    /// Technical spans are copied verbatim; plain text around them is restored.
     pub fn restore(&mut self, text: &str) -> Result<String> {
         ensure!(text.len() <= MAX_INPUT, "Слишком большой фрагмент");
         let mut result = String::with_capacity(text.len() + text.len() / 8);
-        for line in text.split_inclusive('\n') {
-            if line.contains("http://")
-                || line.contains("https://")
-                || line.contains('`')
-                || line.contains("@")
-                || line.contains("::")
-            {
-                result.push_str(line);
-                continue;
+        for line in paragraphs(text) {
+            let chunks = model_lines(line)?;
+            let mut state = RestoreState::line_start();
+            for (i, chunk) in chunks.iter().enumerate() {
+                let last_chunk = i + 1 == chunks.len();
+                self.restore_ru_chunk(chunk, last_chunk, &mut state, &mut result)?;
             }
-            let spans = word_spans(line);
-            if spans.is_empty() {
-                result.push_str(line);
-                continue;
-            }
-            // Refuse rather than silently truncate or restart a sentence in the middle.
-            if spans.len() > 200 {
-                bail!("Длинная строка: раздели её на абзацы до 200 слов");
-            }
-            let words: Vec<String> = spans
-                .iter()
-                .map(|(a, b)| line[*a..*b].to_lowercase())
-                .collect();
-            let encoded = self
-                .tokenizer
-                .encode(words, true)
-                .map_err(|e| anyhow::anyhow!("Tokenizer: {e}"))?;
-            let n = encoded.len();
-            ensure!(n <= 512, "Слишком длинная строка для модели пунктуации");
-            let ids = Tensor::from_array((
-                [1, n],
-                encoded
-                    .get_ids()
-                    .iter()
-                    .map(|v| *v as i64)
-                    .collect::<Vec<_>>(),
-            ))?;
-            let mask = Tensor::from_array((
-                [1, n],
-                encoded
-                    .get_attention_mask()
-                    .iter()
-                    .map(|v| *v as i64)
-                    .collect::<Vec<_>>(),
-            ))?;
-            let types = Tensor::from_array((
-                [1, n],
-                encoded
-                    .get_type_ids()
-                    .iter()
-                    .map(|v| *v as i64)
-                    .collect::<Vec<_>>(),
-            ))?;
-            let outputs = self.model.run(
-                ort::inputs!["input_ids"=>ids,"attention_mask"=>mask,"token_type_ids"=>types],
-            )?;
-            let (shape, scores) = outputs["logits"].try_extract_tensor::<f32>()?;
-            ensure!(
-                shape.len() == 3 && shape[2] == 33 && scores.len() == n * 33,
-                "Неожиданный формат модели"
-            );
-            let mut predictions = vec![RuPrediction::none(); spans.len()];
-            let mut seen = vec![false; spans.len()];
-            for (i, w) in encoded.get_word_ids().iter().enumerate() {
-                if let Some(w) = w.and_then(|w| usize::try_from(w).ok()) {
-                    if w < predictions.len() && !seen[w] {
-                        predictions[w] = RuPrediction::from_logits(&scores[i * 33..(i + 1) * 33]);
-                        seen[w] = true;
-                    }
-                }
-            }
-            ensure!(seen.iter().all(|v| *v), "Модель не вернула метку для слова");
-            let mut offset = 0;
-            let mut sentence_start = true;
-            let mut question_cue = false;
-            let mut after_soft_boundary = false;
-            for (i, (a, b)) in spans.iter().copied().enumerate() {
-                result.push_str(&line[offset..a]);
-                let word = &line[a..b];
-                let next = spans.get(i + 1).map(|p| p.0).unwrap_or(line.len());
-                let after = &line[b..next];
-                let p = predictions[i];
-                let title = sentence_start
-                    || (p.title >= 0.94 && !after_soft_boundary && !introductory_ru(word));
-                result.push_str(&restore_case(word, if title { 0 } else { 1 }));
-                question_cue |= question_cue_ru(word);
-                let following_intro = spans
-                    .get(i + 1)
-                    .is_some_and(|&(x, y)| introductory_ru(&line[x..y]));
-                let existing = after.chars().any(|c| {
-                    matches!(
-                        c,
-                        '.' | ','
-                            | '!'
-                            | '?'
-                            | ':'
-                            | ';'
-                            | '-'
-                            | '—'
-                            | '–'
-                            | '…'
-                            | '/'
-                            | '\\'
-                            | '('
-                            | ')'
-                            | '['
-                            | ']'
-                            | '«'
-                            | '»'
-                            | '"'
-                    )
-                });
-                let punct = if existing {
-                    10
-                } else {
-                    conservative_ru_punctuation(
-                        p,
-                        i + 1 == spans.len(),
-                        question_cue,
-                        following_intro,
-                    )
-                };
-                let mark = match punct {
-                    0 => ".",
-                    1 => ",",
-                    2 => "?",
-                    3 => " —",
-                    4 => "!",
-                    5 => ":",
-                    6 => ";",
-                    8 => "?!",
-                    9 => "…",
-                    _ => "",
-                };
-                result.push_str(mark);
-                sentence_start = matches!(punct, 0 | 2 | 4 | 8 | 9) || has_sentence_boundary(after);
-                after_soft_boundary = matches!(punct, 1 | 3 | 5 | 6)
-                    || after.chars().any(|c| matches!(c, ',' | '—' | ':' | ';'));
-                if sentence_start {
-                    question_cue = false;
-                }
-                offset = b;
-            }
-            result.push_str(&line[offset..]);
         }
         Ok(result)
+    }
+
+    fn restore_ru_chunk(
+        &mut self,
+        chunk: &str,
+        last_chunk: bool,
+        state: &mut RestoreState,
+        out: &mut String,
+    ) -> Result<()> {
+        let ranges = protected_ranges(chunk);
+        let mut start = 0;
+        for range in ranges {
+            self.restore_ru_segment(&chunk[start..range.start], false, state, out)?;
+            out.push_str(&chunk[range.clone()]);
+            state.sentence_start = false;
+            start = range.end;
+        }
+        self.restore_ru_segment(&chunk[start..], last_chunk, state, out)
+    }
+
+    fn restore_ru_segment(
+        &mut self,
+        segment: &str,
+        final_segment: bool,
+        state: &mut RestoreState,
+        out: &mut String,
+    ) -> Result<()> {
+        let spans = word_spans(segment);
+        if spans.is_empty() {
+            state.gap(segment);
+            out.push_str(segment);
+            return Ok(());
+        }
+        let leading = &segment[..spans[0].0];
+        state.gap(leading);
+        let predictions = self.predict_ru(segment, &spans)?;
+        let mut offset = 0;
+        for (i, (a, b)) in spans.iter().copied().enumerate() {
+            out.push_str(&segment[offset..a]);
+            let word = &segment[a..b];
+            let next = spans.get(i + 1).map(|p| p.0).unwrap_or(segment.len());
+            let after = &segment[b..next];
+            let p = predictions[i];
+            let title = state.sentence_start
+                || (p.title >= 0.94 && !state.after_soft_boundary && !introductory_ru(word));
+            out.push_str(&restore_case(word, if title { 0 } else { 1 }));
+            state.question_cue |= question_cue_ru(word);
+            let following_intro = spans
+                .get(i + 1)
+                .is_some_and(|&(x, y)| introductory_ru(&segment[x..y]));
+            let existing = has_existing_punctuation(after);
+            let last_word = i + 1 == spans.len();
+            let terminal_allowed = final_segment && last_word;
+            let acronym_next = spans.get(i + 1).is_some_and(|&(x, y)| {
+                let w = &segment[x..y];
+                w.chars().count() > 1 && w.chars().all(|c| c.is_uppercase())
+            });
+            let mut punct = if existing {
+                10
+            } else {
+                conservative_ru_punctuation(
+                    p,
+                    terminal_allowed,
+                    state.question_cue,
+                    following_intro,
+                )
+            };
+            // Never invent a sentence end in the middle of a phrase, before a
+            // protected span, or at an artificial chunk boundary.
+            if last_word && !terminal_allowed && matches!(punct, 0 | 2 | 4 | 8 | 9) {
+                punct = 10;
+            }
+            if acronym_next && punct == 0 {
+                punct = 10;
+            }
+            // A question cue inside a phrase is not a sentence end.
+            if punct == 2 && !last_word && question_cue_ru(word) {
+                punct = 10;
+            }
+            let mark = match punct {
+                0 => ".",
+                1 => ",",
+                2 => "?",
+                3 => " —",
+                4 => "!",
+                5 => ":",
+                6 => ";",
+                8 => "?!",
+                9 => "…",
+                _ => "",
+            };
+            out.push_str(mark);
+            state.sentence_start =
+                matches!(punct, 0 | 2 | 4 | 8 | 9) || has_sentence_boundary(after);
+            state.after_soft_boundary = matches!(punct, 1 | 3 | 5 | 6)
+                || after.chars().any(|c| matches!(c, ',' | '—' | ':' | ';'));
+            if state.sentence_start {
+                state.question_cue = false;
+            }
+            offset = b;
+        }
+        let trailing = &segment[offset..];
+        state.gap(trailing);
+        out.push_str(trailing);
+        Ok(())
+    }
+
+    fn predict_ru(&mut self, segment: &str, spans: &[(usize, usize)]) -> Result<Vec<RuPrediction>> {
+        let words: Vec<String> = spans
+            .iter()
+            .map(|(a, b)| segment[*a..*b].to_lowercase())
+            .collect();
+        let encoded = self
+            .tokenizer
+            .encode(words, true)
+            .map_err(|e| anyhow::anyhow!("Tokenizer: {e}"))?;
+        let n = encoded.len();
+        ensure!(n <= 512, "Слишком длинная строка для модели пунктуации");
+        let ids = Tensor::from_array((
+            [1, n],
+            encoded
+                .get_ids()
+                .iter()
+                .map(|v| *v as i64)
+                .collect::<Vec<_>>(),
+        ))?;
+        let mask = Tensor::from_array((
+            [1, n],
+            encoded
+                .get_attention_mask()
+                .iter()
+                .map(|v| *v as i64)
+                .collect::<Vec<_>>(),
+        ))?;
+        let types = Tensor::from_array((
+            [1, n],
+            encoded
+                .get_type_ids()
+                .iter()
+                .map(|v| *v as i64)
+                .collect::<Vec<_>>(),
+        ))?;
+        let outputs = self
+            .model
+            .run(ort::inputs!["input_ids"=>ids,"attention_mask"=>mask,"token_type_ids"=>types])?;
+        let (shape, scores) = outputs["logits"].try_extract_tensor::<f32>()?;
+        ensure!(
+            shape.len() == 3 && shape[2] == 33 && scores.len() == n * 33,
+            "Неожиданный формат модели"
+        );
+        let mut predictions = vec![RuPrediction::none(); spans.len()];
+        let mut seen = vec![false; spans.len()];
+        for (i, w) in encoded.get_word_ids().iter().enumerate() {
+            if let Some(w) = w.and_then(|w| usize::try_from(w).ok())
+                && w < predictions.len()
+                && !seen[w]
+            {
+                predictions[w] = RuPrediction::from_logits(&scores[i * 33..(i + 1) * 33]);
+                seen[w] = true;
+            }
+        }
+        ensure!(seen.iter().all(|v| *v), "Модель не вернула метку для слова");
+        Ok(predictions)
     }
 }
 /// A spelling engine may propose arbitrary substitutions. Accept only a local
@@ -262,8 +291,8 @@ pub fn safe_spelling_suggestion(word: &str, suggestion: &str) -> bool {
     for (i, row) in d.iter_mut().enumerate() {
         row[0] = i;
     }
-    for j in 0..=b.len() {
-        d[0][j] = j;
+    for (j, cell) in d[0].iter_mut().enumerate() {
+        *cell = j;
     }
     for i in 1..=a.len() {
         for j in 1..=b.len() {
@@ -412,7 +441,7 @@ fn has_sentence_boundary(after: &str) -> bool {
         && after.chars().any(char::is_whitespace)
 }
 
-fn word_spans(text: &str) -> Vec<(usize, usize)> {
+pub(crate) fn word_spans(text: &str) -> Vec<(usize, usize)> {
     let mut spans = Vec::new();
     let mut start = None;
     for (i, c) in text.char_indices() {
@@ -427,6 +456,55 @@ fn word_spans(text: &str) -> Vec<(usize, usize)> {
     }
     spans
 }
+#[derive(Clone, Copy)]
+struct RestoreState {
+    sentence_start: bool,
+    question_cue: bool,
+    after_soft_boundary: bool,
+}
+impl RestoreState {
+    fn line_start() -> Self {
+        Self {
+            sentence_start: true,
+            question_cue: false,
+            after_soft_boundary: false,
+        }
+    }
+    fn gap(&mut self, text: &str) {
+        if has_sentence_boundary(text) {
+            self.sentence_start = true;
+            self.question_cue = false;
+        }
+        if text.chars().any(|c| matches!(c, ',' | '—' | ':' | ';')) {
+            self.after_soft_boundary = true;
+        }
+    }
+}
+fn has_existing_punctuation(after: &str) -> bool {
+    after.chars().any(|c| {
+        matches!(
+            c,
+            '.' | ','
+                | '!'
+                | '?'
+                | ':'
+                | ';'
+                | '-'
+                | '—'
+                | '–'
+                | '…'
+                | '/'
+                | '\\'
+                | '('
+                | ')'
+                | '['
+                | ']'
+                | '«'
+                | '»'
+                | '"'
+        )
+    })
+}
 fn restore_case(word: &str, mode: usize) -> String {
     // Never downcase existing acronyms/names, change only all-lowercase tokens.
     if mode != 0 || word.chars().any(char::is_uppercase) {
@@ -437,6 +515,210 @@ fn restore_case(word: &str, mode: usize) -> String {
         return String::new();
     };
     first.to_uppercase().chain(iter).collect()
+}
+
+/// English Edge-Punct-Casing (Apache-2.0) with the documented 200-token
+/// CNN-BiLSTM inputs. Uses the same local ONNX Runtime as Russian; no additional runtime.
+/// Model reference: https://huggingface.co/frankyoujian/Edge-Punct-Casing
+pub struct EnglishPunctuator {
+    model: Session,
+    unigram: tokenizers::models::unigram::Unigram,
+}
+impl EnglishPunctuator {
+    pub fn load(dir: &Path) -> Result<Self> {
+        let vocab = std::fs::read_to_string(dir.join("bpe.vocab"))?;
+        let vocab = vocab
+            .lines()
+            .map(|line| {
+                let (piece, score) = line
+                    .rsplit_once('\t')
+                    .ok_or_else(|| anyhow::anyhow!("Повреждён словарь EN"))?;
+                Ok((piece.to_owned(), score.parse::<f64>()?))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        ensure!(
+            vocab.first().map(|p| p.0.as_str()) == Some("<unk>")
+                && vocab.get(1).map(|p| p.0.as_str()) == Some("<s>")
+                && vocab.get(2).map(|p| p.0.as_str()) == Some("</s>"),
+            "Неверный словарь EN"
+        );
+        let unigram = tokenizers::models::unigram::Unigram::from(vocab, Some(0), false)
+            .map_err(|e| anyhow::anyhow!("Tokenizer EN: {e}"))?;
+        let model = Session::builder()?
+            .with_intra_threads(2)?
+            .commit_from_file(dir.join("model.int8.onnx"))?;
+        Ok(Self { model, unigram })
+    }
+    pub fn restore(&mut self, text: &str) -> Result<String> {
+        ensure!(text.len() <= MAX_INPUT, "Слишком большой фрагмент");
+        let mut result = String::with_capacity(text.len() + text.len() / 8);
+        for line in paragraphs(text) {
+            let chunks = text::split_model_lines(line, |s| Ok(self.piece_count(s)? <= 198))?;
+            let mut state = RestoreState::line_start();
+            for (i, chunk) in chunks.iter().enumerate() {
+                let last_chunk = i + 1 == chunks.len();
+                self.restore_en_chunk(chunk, last_chunk, &mut state, &mut result)?;
+            }
+        }
+        Ok(result)
+    }
+
+    fn piece_count(&mut self, text: &str) -> Result<usize> {
+        use tokenizers::Model;
+        let mut total = 0;
+        for (a, b) in word_spans(text) {
+            let word = format!("▁{}", text[a..b].to_lowercase());
+            let pieces = self
+                .unigram
+                .tokenize(&word)
+                .map_err(|e| anyhow::anyhow!("Tokenizer EN: {e}"))?;
+            total += pieces.len();
+        }
+        Ok(total)
+    }
+
+    fn restore_en_chunk(
+        &mut self,
+        chunk: &str,
+        last_chunk: bool,
+        state: &mut RestoreState,
+        out: &mut String,
+    ) -> Result<()> {
+        let ranges = protected_ranges(chunk);
+        let mut start = 0;
+        for range in ranges {
+            self.restore_en_segment(&chunk[start..range.start], false, state, out)?;
+            out.push_str(&chunk[range.clone()]);
+            state.sentence_start = false;
+            start = range.end;
+        }
+        self.restore_en_segment(&chunk[start..], last_chunk, state, out)
+    }
+
+    fn restore_en_segment(
+        &mut self,
+        segment: &str,
+        final_segment: bool,
+        state: &mut RestoreState,
+        out: &mut String,
+    ) -> Result<()> {
+        use tokenizers::Model;
+        const MAX: usize = 200;
+        // English contractions and hyphenated words remain intact. Trim only
+        // surrounding punctuation; keep every original byte in the final projection.
+        let mut spans = Vec::new();
+        let mut offset = 0;
+        for token in segment.split_whitespace() {
+            let a = offset
+                + segment[offset..]
+                    .find(token)
+                    .context("Не удалось определить позицию слова")?;
+            offset = a + token.len();
+            let first = token
+                .char_indices()
+                .find(|(_, c)| c.is_alphanumeric())
+                .map(|(i, _)| i);
+            let last = token
+                .char_indices()
+                .rev()
+                .find(|(_, c)| c.is_alphanumeric())
+                .map(|(i, c)| i + c.len_utf8());
+            if let (Some(a1), Some(b1)) = (first, last) {
+                spans.push((a + a1, a + b1));
+            }
+        }
+        if spans.is_empty() {
+            state.gap(segment);
+            out.push_str(segment);
+            return Ok(());
+        }
+        let leading = &segment[..spans[0].0];
+        state.gap(leading);
+        let mut ids = vec![1i32];
+        let mut valids = vec![1i32];
+        for (a, b) in spans.iter().copied() {
+            let word = format!("▁{}", segment[a..b].to_lowercase());
+            let pieces = self
+                .unigram
+                .tokenize(&word)
+                .map_err(|e| anyhow::anyhow!("Tokenizer EN: {e}"))?;
+            ensure!(
+                !pieces.is_empty() && ids.len() + pieces.len() < MAX,
+                "Слишком длинная строка для модели пунктуации"
+            );
+            for (i, piece) in pieces.iter().enumerate() {
+                ids.push(piece.id as i32);
+                valids.push(if i == 0 { 1 } else { 0 });
+            }
+        }
+        ids.push(2);
+        valids.push(1);
+        ids.resize(MAX, 0);
+        valids.resize(MAX, 0);
+        let labels = spans.len() + 2;
+        let outputs = self.model.run(ort::inputs![
+            Tensor::from_array(([1, MAX], ids))?,
+            Tensor::from_array(([1, MAX], valids))?,
+            Tensor::from_array(([1], vec![labels as i32]))?
+        ])?;
+        let (cs, case) = outputs[0].try_extract_tensor::<f32>()?;
+        let (ps, punct) = outputs[1].try_extract_tensor::<f32>()?;
+        ensure!(
+            cs.len() == 2
+                && ps.len() == 2
+                && cs[1] == 4
+                && ps[1] == 4
+                && case.len() == spans.len() * 4
+                && punct.len() == case.len(),
+            "Неожиданный формат модели EN"
+        );
+        let argmax = |values: &[f32]| {
+            values
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .map(|(i, _)| i)
+                .unwrap_or(0)
+        };
+        let mut offset = 0;
+        for (i, (a, b)) in spans.iter().copied().enumerate() {
+            out.push_str(&segment[offset..a]);
+            let word = &segment[a..b];
+            let next = spans.get(i + 1).map(|p| p.0).unwrap_or(segment.len());
+            let after = &segment[b..next];
+            let c = argmax(&case[i * 4..(i + 1) * 4]);
+            let p = argmax(&punct[i * 4..(i + 1) * 4]);
+            if word.chars().any(char::is_uppercase) || !state.sentence_start {
+                out.push_str(word)
+            } else if c == 1 {
+                out.push_str(&word.to_uppercase())
+            } else if c == 2 {
+                out.push_str(&restore_case(word, 0))
+            } else {
+                out.push_str(word)
+            };
+            let last_word = i + 1 == spans.len();
+            let terminal_allowed = final_segment && last_word;
+            let existing = has_existing_punctuation(after);
+            let mut mark = match p {
+                1 => ",",
+                2 => ".",
+                3 => "?",
+                _ => "",
+            };
+            if existing || (last_word && !terminal_allowed && matches!(p, 2 | 3)) {
+                mark = "";
+            }
+            out.push_str(mark);
+            state.sentence_start = matches!(mark, "." | "?") || has_sentence_boundary(after);
+            state.after_soft_boundary = mark == ",";
+            offset = b;
+        }
+        let trailing = &segment[offset..];
+        state.gap(trailing);
+        out.push_str(trailing);
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -530,180 +812,5 @@ mod tests {
             p.restore("https://example.com/a\n").unwrap(),
             "https://example.com/a\n"
         );
-    }
-}
-
-/// English Edge-Punct-Casing (Apache-2.0) with the documented 200-token
-/// CNN-BiLSTM inputs. Uses the same local ONNX Runtime as Russian; no additional runtime.
-/// Model reference: https://huggingface.co/frankyoujian/Edge-Punct-Casing
-pub struct EnglishPunctuator {
-    model: Session,
-    unigram: tokenizers::models::unigram::Unigram,
-}
-impl EnglishPunctuator {
-    pub fn load(dir: &Path) -> Result<Self> {
-        let vocab = std::fs::read_to_string(dir.join("bpe.vocab"))?;
-        let vocab = vocab
-            .lines()
-            .map(|line| {
-                let (piece, score) = line
-                    .rsplit_once('\t')
-                    .ok_or_else(|| anyhow::anyhow!("Повреждён словарь EN"))?;
-                Ok((piece.to_owned(), score.parse::<f64>()?))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        ensure!(
-            vocab.get(0).map(|p| p.0.as_str()) == Some("<unk>")
-                && vocab.get(1).map(|p| p.0.as_str()) == Some("<s>")
-                && vocab.get(2).map(|p| p.0.as_str()) == Some("</s>"),
-            "Неверный словарь EN"
-        );
-        let unigram = tokenizers::models::unigram::Unigram::from(vocab, Some(0), false)
-            .map_err(|e| anyhow::anyhow!("Tokenizer EN: {e}"))?;
-        let model = Session::builder()?
-            .with_intra_threads(2)?
-            .commit_from_file(dir.join("model.int8.onnx"))?;
-        Ok(Self { model, unigram })
-    }
-    pub fn restore(&mut self, text: &str) -> Result<String> {
-        use tokenizers::Model;
-        ensure!(text.len() <= MAX_INPUT, "Слишком большой фрагмент");
-        const MAX: usize = 200;
-        let mut result = String::with_capacity(text.len() + text.len() / 8);
-        for line in text.split_inclusive('\n') {
-            if line.contains("http://")
-                || line.contains("https://")
-                || line.contains('`')
-                || line.contains('@')
-                || line.contains("::")
-            {
-                result.push_str(line);
-                continue;
-            }
-            // English contractions and hyphenated words remain intact. Trim only
-            // surrounding punctuation; keep every original byte in the final projection.
-            let mut spans = Vec::new();
-            let mut offset = 0;
-            for token in line.split_whitespace() {
-                let a = offset
-                    + line[offset..]
-                        .find(token)
-                        .context("Не удалось определить позицию слова")?;
-                offset = a + token.len();
-                let first = token
-                    .char_indices()
-                    .find(|(_, c)| c.is_alphanumeric())
-                    .map(|(i, _)| i);
-                let last = token
-                    .char_indices()
-                    .rev()
-                    .find(|(_, c)| c.is_alphanumeric())
-                    .map(|(i, c)| i + c.len_utf8());
-                if let (Some(a1), Some(b1)) = (first, last) {
-                    spans.push((a + a1, a + b1));
-                }
-            }
-            if spans.is_empty() {
-                result.push_str(line);
-                continue;
-            }
-            let mut ids = vec![1i32];
-            let mut valids = vec![1i32];
-            for (a, b) in spans.iter().copied() {
-                let word = format!("▁{}", line[a..b].to_lowercase());
-                let pieces = self
-                    .unigram
-                    .tokenize(&word)
-                    .map_err(|e| anyhow::anyhow!("Tokenizer EN: {e}"))?;
-                ensure!(
-                    !pieces.is_empty() && ids.len() + pieces.len() < MAX,
-                    "Длинная строка: раздели её на абзацы"
-                );
-                for (i, piece) in pieces.iter().enumerate() {
-                    ids.push(piece.id as i32);
-                    valids.push(if i == 0 { 1 } else { 0 });
-                }
-            }
-            ids.push(2);
-            valids.push(1);
-            ids.resize(MAX, 0);
-            valids.resize(MAX, 0);
-            let labels = spans.len() + 2;
-            let outputs = self.model.run(ort::inputs![
-                Tensor::from_array(([1, MAX], ids))?,
-                Tensor::from_array(([1, MAX], valids))?,
-                Tensor::from_array(([1], vec![labels as i32]))?
-            ])?;
-            let (cs, case) = outputs[0].try_extract_tensor::<f32>()?;
-            let (ps, punct) = outputs[1].try_extract_tensor::<f32>()?;
-            ensure!(
-                cs.len() == 2
-                    && ps.len() == 2
-                    && cs[1] == 4
-                    && ps[1] == 4
-                    && case.len() == spans.len() * 4
-                    && punct.len() == case.len(),
-                "Неожиданный формат модели EN"
-            );
-            let argmax = |values: &[f32]| {
-                values
-                    .iter()
-                    .enumerate()
-                    .max_by(|a, b| a.1.total_cmp(b.1))
-                    .map(|(i, _)| i)
-                    .unwrap_or(0)
-            };
-            offset = 0;
-            for (i, (a, b)) in spans.iter().copied().enumerate() {
-                result.push_str(&line[offset..a]);
-                let word = &line[a..b];
-                let next = spans.get(i + 1).map(|p| p.0).unwrap_or(line.len());
-                let after = &line[b..next];
-                let c = argmax(&case[i * 4..(i + 1) * 4]);
-                let p = argmax(&punct[i * 4..(i + 1) * 4]);
-                if word.chars().any(char::is_uppercase) {
-                    result.push_str(word)
-                } else if c == 1 {
-                    result.push_str(&word.to_uppercase())
-                } else if c == 2 {
-                    result.push_str(&restore_case(word, 0))
-                } else {
-                    result.push_str(word)
-                };
-                if !after.chars().any(|c| {
-                    matches!(
-                        c,
-                        '.' | ','
-                            | '!'
-                            | '?'
-                            | ':'
-                            | ';'
-                            | '-'
-                            | '—'
-                            | '–'
-                            | '…'
-                            | '/'
-                            | '\\'
-                            | '('
-                            | ')'
-                            | '['
-                            | ']'
-                            | '«'
-                            | '»'
-                            | '"'
-                    )
-                }) {
-                    result.push_str(match p {
-                        1 => ",",
-                        2 => ".",
-                        3 => "?",
-                        _ => "",
-                    });
-                }
-                offset = b;
-            }
-            result.push_str(&line[offset..]);
-        }
-        Ok(result)
     }
 }
