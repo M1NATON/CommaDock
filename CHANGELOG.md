@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.1
+
+- Bundle Russian and English Hunspell dictionaries for offline spelling, including mixed-language text and missing spaces.
+- Improve selection capture in Windows Edit and RichEdit fields and clarify toolbar errors.
+
 ## 0.4.0
 
 - Preview changes before replacing a selection, recover the last result and undo a verified replacement.

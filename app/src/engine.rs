@@ -50,6 +50,7 @@ impl Engine {
 
 #[derive(Default)]
 struct Models {
+    spelling: Spelling,
     ru: Option<Punctuator>,
     en: Option<EnglishPunctuator>,
     ru_en: Option<Translator>,
@@ -61,6 +62,139 @@ fn cached<T>(slot: &mut Option<T>, load: impl FnOnce() -> Result<T>) -> Result<&
         return Ok(value);
     }
     Ok(slot.insert(load()?))
+}
+
+#[derive(Default)]
+pub(super) struct Spelling {
+    ru: Option<spellbook::Dictionary>,
+    en: Option<spellbook::Dictionary>,
+}
+
+impl Spelling {
+    pub(super) fn correct(
+        &mut self,
+        root: &std::path::Path,
+        text: &str,
+        exceptions: &[String],
+    ) -> Result<String> {
+        use anyhow::Context;
+        let mut out = String::with_capacity(text.len());
+        let mut suggestions = Vec::new();
+        for_plain(text, &mut out, |plain, out| {
+            let mut offset = 0;
+            for word in
+                plain.split(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '-' | '\'' | '’'))
+            {
+                let len = word.chars().count();
+                if !(3..=64).contains(&len) || word.chars().skip(1).any(char::is_uppercase) {
+                    continue;
+                }
+                let (lang, slot) = if word.chars().all(|c| matches!(c, 'А'..='я' | 'ё' | 'Ё')) {
+                    ("ru", &mut self.ru)
+                } else if word.bytes().all(|b| b.is_ascii_alphabetic()) {
+                    ("en", &mut self.en)
+                } else {
+                    continue;
+                };
+                let dict = cached(slot, || {
+                    let dir = root.join("spelling").join(lang);
+                    let read = |name: &str| {
+                        std::fs::read_to_string(dir.join(name))
+                            .with_context(|| format!("Не удалось прочитать словарь {lang}: {name}"))
+                    };
+                    let aff = read("index.aff")?;
+                    let dic = read("index.dic")?;
+                    ensure!(
+                        aff.starts_with("SET UTF-8")
+                            && dic
+                                .lines()
+                                .next()
+                                .and_then(|n| n.parse::<usize>().ok())
+                                .is_some_and(|n| n > 0 && n == dic.lines().skip(1).count()),
+                        "Повреждён словарь {lang}"
+                    );
+                    spellbook::Dictionary::new(&aff, &dic)
+                        .map_err(|e| anyhow::anyhow!("Ошибка словаря {lang}: {e}"))
+                })?;
+                if dict.check(word)
+                    || (!exceptions.is_empty() && exceptions.contains(&word.to_lowercase()))
+                {
+                    continue;
+                }
+                suggestions.clear();
+                dict.suggest(word, &mut suggestions);
+                // Prefer one substitution over losing a letter («севодня» → «сегодня», not «сводня»).
+                let mut candidates = suggestions
+                    .iter()
+                    .filter(|s| prooflet_core::safe_spelling_suggestion(word, s));
+                let split;
+                let answer = if let Some(first) = candidates.next() {
+                    if first.chars().count() >= len {
+                        first
+                    } else {
+                        candidates
+                            .find(|s| {
+                                s.chars().count() == len
+                                    && word.chars().zip(s.chars()).filter(|(a, b)| a != b).count()
+                                        == 1
+                            })
+                            .unwrap_or(first)
+                    }
+                } else if let Some(pair) = split_joined(dict, word, len) {
+                    split = pair;
+                    &split
+                } else {
+                    continue;
+                };
+                let start = word.as_ptr() as usize - plain.as_ptr() as usize;
+                out.push_str(&plain[offset..start]);
+                out.push_str(answer);
+                offset = start + word.len();
+            }
+            out.push_str(&plain[offset..]);
+            Ok(())
+        })?;
+        Ok(out)
+    }
+}
+
+// Only split unknown words at an unambiguous boundary; never guess both halves.
+fn split_joined(dict: &spellbook::Dictionary, word: &str, len: usize) -> Option<String> {
+    let mut exact = None;
+    let mut incomplete = None;
+    let mut ambiguous = false;
+    for (i, (byte, _)) in word.char_indices().enumerate().skip(3) {
+        if len - i < 3 {
+            break;
+        }
+        let (left, right) = word.split_at(byte);
+        if !dict.check(right) {
+            continue;
+        }
+        if dict.check(left) {
+            if exact.replace((left, right)).is_some() {
+                return None;
+            }
+        } else if i >= 5 && len - i >= 4 && incomplete.replace((left, right)).is_some() {
+            ambiguous = true;
+        }
+    }
+    if let Some((left, right)) = exact {
+        return Some(format!("{left} {right}"));
+    }
+    if ambiguous {
+        return None;
+    }
+    let (left, right) = incomplete?;
+    let mut suggestions = Vec::new();
+    dict.suggest(left, &mut suggestions);
+    let fixed = suggestions.first()?;
+    let suffix = fixed.strip_prefix(left)?;
+    if suffix.chars().count() != 1 || !suffix.chars().all(char::is_alphabetic) || !dict.check(fixed)
+    {
+        return None;
+    }
+    Some(format!("{fixed} {right}"))
 }
 
 impl Models {
@@ -78,6 +212,21 @@ impl Models {
         if let Operation::Tool(tool) = op {
             return Ok(tool.apply(text));
         }
+        let corrected;
+        let text = if op == Operation::Correct {
+            corrected = if root.join("spelling").try_exists()? {
+                let exceptions: Vec<_> = crate::preferences::word_exceptions()
+                    .into_iter()
+                    .map(|w| w.to_lowercase())
+                    .collect();
+                self.spelling.correct(root, text, &exceptions)?
+            } else {
+                platform::spelling(text)?
+            };
+            corrected.as_str()
+        } else {
+            text
+        };
         let mut output = String::with_capacity(text.len());
         for paragraph in prooflet_core::paragraphs(text) {
             let body = paragraph.trim_end_matches(['\r', '\n']);
@@ -113,13 +262,7 @@ impl Models {
                     Ok(())
                 })?;
             } else {
-                let corrected;
-                let source = if op == Operation::Correct {
-                    corrected = platform::spelling(body)?;
-                    corrected.as_str()
-                } else {
-                    body
-                };
+                let source = body;
                 let result = match Direction::from_text(body) {
                     Direction::RuEn => {
                         cached(&mut self.ru, || Punctuator::load(&root.join("rupunct")))?
@@ -231,6 +374,71 @@ fn swap_key(c: char, ru: bool) -> char {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "requires local Hunspell dictionaries"]
+    fn offline_spelling() {
+        let mut spelling = Spelling::default();
+        let root = crate::models_dir();
+        assert_eq!(
+            spelling
+                .correct(
+                    &root,
+                    "прекраснуюкнигу прекраснукнигу `прекраснукнигу` приветмир",
+                    &["приветмир".into()]
+                )
+                .unwrap(),
+            "прекрасную книгу прекрасную книгу `прекраснукнигу` приветмир"
+        );
+        assert_eq!(
+            spelling
+                .correct(
+                    &root,
+                    "привте севодня кампьютер сообшение програмирование recieve",
+                    &[]
+                )
+                .unwrap(),
+            "привет сегодня компьютер сообщение программирование receive"
+        );
+        let protected = "Привте! `recieve`\r\nhttps://example.com/recieve me@recieve.com RU API myVar test_привте 123recieve";
+        assert_eq!(
+            spelling
+                .correct(&root, protected, &["привте".into()])
+                .unwrap(),
+            protected
+        );
+    }
+    #[test]
+    #[ignore = "requires local dictionaries, models and ONNX Runtime"]
+    fn correct_but_not_punctuation_repairs_words() {
+        let mut models = Models::default();
+        let phrase = "Мы нашли прекраснукнигу.";
+        let fixed = models
+            .transform(
+                &crate::models_dir(),
+                Operation::Correct,
+                phrase,
+                Target::default(),
+            )
+            .unwrap();
+        assert!(fixed.contains("прекрасную книгу"), "{fixed}");
+        let text = "севодня пришло сообшение\r\nwe recieve mail";
+        for (op, expected) in [
+            (
+                Operation::Correct,
+                "сегодня пришло сообщение\r\nwe receive mail",
+            ),
+            (Operation::Punctuation, text),
+        ] {
+            let result = models
+                .transform(&crate::models_dir(), op, text, Target::default())
+                .unwrap();
+            assert!(
+                prooflet_core::punctuation_preserves_words(expected, &result),
+                "{result}"
+            );
+            assert!(result.contains("\r\n"));
+        }
+    }
     #[test]
     fn tools_preserve_technical_text_and_line_breaks() {
         assert_eq!(Tool::Layout.apply("Ghbdtn rfr ltkf"), "Привет как дела");

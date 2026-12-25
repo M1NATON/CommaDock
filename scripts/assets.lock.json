@@ -2,6 +2,42 @@
   "schema": 1,
   "models": [
     {
+      "path": "models/spelling/ru/index.aff",
+      "size": 71236,
+      "sha256": "38ce7d4af78e211e9bafe4bf7e3d6a2c420591136cb738ec6648f8fdf6524cd7",
+      "url": "https://cdn.jsdelivr.net/npm/dictionary-ru@3.0.0/index.aff"
+    },
+    {
+      "path": "models/spelling/ru/index.dic",
+      "size": 3473191,
+      "sha256": "f6047416a0204adbecf3a451b874ec8a97ee37e2cbc714466ef04d8dbcc0d6fc",
+      "url": "https://cdn.jsdelivr.net/npm/dictionary-ru@3.0.0/index.dic"
+    },
+    {
+      "path": "models/spelling/ru/license",
+      "size": 1886,
+      "sha256": "262af2f6ad70a61e5ee1332ff44fa8ee50edca819cf33207d8ad6ba6a0c9be52",
+      "url": "https://cdn.jsdelivr.net/npm/dictionary-ru@3.0.0/license"
+    },
+    {
+      "path": "models/spelling/en/index.aff",
+      "size": 3086,
+      "sha256": "8ae1f19d4840d957728ad90555d5a8dff6cc5c046279c95ff0c00fc0a0136c7b",
+      "url": "https://cdn.jsdelivr.net/npm/dictionary-en@4.0.0/index.aff"
+    },
+    {
+      "path": "models/spelling/en/index.dic",
+      "size": 551762,
+      "sha256": "f0b1a234bd178bdd01875b2a392a9647f888b8fe879f79c52aae62c2759b3647",
+      "url": "https://cdn.jsdelivr.net/npm/dictionary-en@4.0.0/index.dic"
+    },
+    {
+      "path": "models/spelling/en/license",
+      "size": 15731,
+      "sha256": "2a7e8d8ae9e8facc84818546ae2a8d83aec5e9c80a675ff789acd1c338b53b3d",
+      "url": "https://cdn.jsdelivr.net/npm/dictionary-en@4.0.0/license"
+    },
+    {
       "path": "models/rupunct/config.json",
       "size": 2527,
       "sha256": "6924a8cf41ec2bd3a3aa73a387ae0ccd0aed253ec7cac4d2f53c7d27440891eb",

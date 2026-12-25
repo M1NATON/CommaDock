@@ -292,7 +292,24 @@ impl Strip {
                                 }
                             }
                             Err(err) => {
-                                this.notice = Some("Выдели текст в другом приложении".into());
+                                if this.test_hotkey {
+                                    eprintln!("Capture failed: {err}");
+                                }
+                                this.notice = Some(match err.as_str() {
+                                    "Приложение не предоставляет выделение" => {
+                                        "Поле недоступно".into()
+                                    }
+                                    "Поля паролей не поддерживаются" => {
+                                        "Поле пароля".into()
+                                    }
+                                    "Приложение исключено из обработки" => {
+                                        "В исключениях".into()
+                                    }
+                                    "Нет выделенного текста или фрагмент слишком большой" => {
+                                        "Проверь выделение".into()
+                                    }
+                                    _ => "Ошибка · см. ?".into(),
+                                });
                                 this.detail = Some(err.into());
                                 let _ = platform::show_popup(window, &platform::cursor_anchor());
                                 this.focus.focus(window, cx);
@@ -860,9 +877,7 @@ impl Render for Strip {
                         .on_click(cx.listener(|this, _, window, cx| this.copy_last(window, cx))),
                 )
             })
-            .when(!self.tools && !self.reviewing, |view| {
-                view.child(div().flex_1())
-            })
+            .when(ready && !self.tools, |view| view.child(div().flex_1()))
             .when(!ready && !self.busy && !self.reviewing, |view| {
                 view.child(
                     Button::new("settings")
@@ -980,12 +995,16 @@ fn self_test() -> anyhow::Result<()> {
         .translate("I am working on a new project.")?;
     anyhow::ensure!(t.contains("проект"), "Unexpected EN→RU: {t}");
     println!("EN→RU: {t}");
-    let s = platform::spelling("I recieved your mesage.")?;
-    anyhow::ensure!(s != "I recieved your mesage.", "No spelling corrections");
+    let mut spelling = engine::Spelling::default();
+    let s = spelling.correct(&models, "I recieved your mesage.", &[])?;
+    anyhow::ensure!(
+        s == "I received your message.",
+        "Unexpected EN spelling: {s}"
+    );
     println!("Spelling: {s}");
-    let ru = platform::spelling("Я палучил сообшение.")?;
+    let ru = spelling.correct(&models, "Я палучил сообшение.", &[])?;
     println!("RU spelling: {ru}");
-    anyhow::ensure!(ru != "Я палучил сообшение.", "RU spelling unchanged");
+    anyhow::ensure!(ru == "Я получил сообщение.", "Unexpected RU spelling: {ru}");
     Ok(())
 }
 

@@ -19,7 +19,7 @@ A binary installer must contain it, or an equivalent complete dependency attribu
    preserve its author metadata and source archive and include the applicable standard
    permission text, explicitly distinguishing supplied facts from any inferred attribution.
 5. For MPL-2.0 dependencies, preserve the unmodified corresponding source archive.
-   For this lock: fxtranslate 0.5.0 and option-ext 0.2.0. Verify archive bytes against
+   Include spellbook 0.4.2, fxtranslate 0.5.0 and option-ext 0.2.0. Verify archive bytes against
    Cargo.lock SHA-256. Include the applicable MPL license. Changes to these sources must
    also be made available under MPL as applicable.
 6. Copy the application LICENSE, docs/licenses/Lucide.txt and ONNX Runtime upstream

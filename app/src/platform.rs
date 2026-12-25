@@ -398,6 +398,127 @@ mod win {
             ok.then(|| String::from_utf16_lossy(&buf[..len as usize]))
         }
     }
+    // RichEdit counts a paragraph break as one UTF-16 unit, WM_GETTEXT returns CRLF.
+    fn edit_slice(text: &[u16], start: u32, end: u32, rich: bool) -> Result<String> {
+        let mut start = start as usize;
+        let mut end = end as usize;
+        if rich {
+            let mut i = 0;
+            while i < end && i + 1 < text.len() {
+                if text[i] == 13 && text[i + 1] == 10 {
+                    if i < start {
+                        start += 1;
+                    }
+                    end += 1;
+                }
+                i += 1;
+            }
+        }
+        let slice = text.get(start..end).context("Выделение изменилось")?;
+        let value = String::from_utf16(slice)?;
+        ensure!(
+            !value.trim().is_empty() && value.len() <= prooflet_core::MAX_INPUT,
+            "Нет текста или превышен лимит"
+        );
+        Ok(value)
+    }
+
+    unsafe fn edit_selection(
+        field: &IUIAutomationElement,
+        hwnd: HWND,
+        pid: i32,
+    ) -> Result<Capture> {
+        use windows::Win32::{
+            Foundation::{LPARAM, WPARAM},
+            UI::WindowsAndMessaging::{
+                ES_PASSWORD, ES_READONLY, GUITHREADINFO, GWL_STYLE, GetClassNameW,
+                GetGUIThreadInfo, GetWindowLongW, SMTO_ABORTIFHUNG, SendMessageTimeoutW,
+                WM_GETTEXT, WM_GETTEXTLENGTH,
+            },
+        };
+        const EM_GETSEL: u32 = 0xb0;
+        const EM_GETPASSWORDCHAR: u32 = 0xd2;
+        unsafe {
+            let edit = field.CurrentNativeWindowHandle()?;
+            let mut owner = 0;
+            let thread = GetWindowThreadProcessId(edit, Some(&mut owner));
+            ensure!(thread != 0 && owner == pid as u32, "Поле другого процесса");
+            let mut info = GUITHREADINFO {
+                cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+                ..Default::default()
+            };
+            GetGUIThreadInfo(thread, &mut info)?;
+            ensure!(
+                info.hwndFocus == edit && info.hwndActive == hwnd,
+                "Поле не в фокусе"
+            );
+            let mut class = [0; 64];
+            let n = GetClassNameW(edit, &mut class) as usize;
+            let class = String::from_utf16(&class[..n])?.to_ascii_lowercase();
+            let class = class
+                .strip_prefix("windowsforms10.")
+                .unwrap_or(&class)
+                .split('.')
+                .next()
+                .unwrap_or_default();
+            let rich = matches!(class, "richedit20w" | "richedit50w" | "richeditd2dpt");
+            ensure!(rich || class == "edit", "Неподдерживаемое поле");
+            let send = |msg, w, l| -> Result<usize> {
+                let mut result = 0;
+                ensure!(
+                    SendMessageTimeoutW(
+                        edit,
+                        msg,
+                        WPARAM(w),
+                        LPARAM(l),
+                        SMTO_ABORTIFHUNG,
+                        150,
+                        Some(&mut result)
+                    )
+                    .0 != 0,
+                    "Поле не отвечает"
+                );
+                Ok(result)
+            };
+            let style = GetWindowLongW(edit, GWL_STYLE);
+            ensure!(
+                style != 0
+                    && style & ES_PASSWORD == 0
+                    && send(EM_GETPASSWORDCHAR, 0, 0)? == 0
+                    && !field.CurrentIsPassword()?.as_bool(),
+                "Защищённое поле"
+            );
+            let selection = || -> Result<(u32, u32)> {
+                let (mut a, mut b) = (0u32, 0u32);
+                send(EM_GETSEL, (&raw mut a) as usize, (&raw mut b) as isize)?;
+                ensure!(
+                    a < b && b - a <= prooflet_core::MAX_INPUT as u32,
+                    "Нет выделения или превышен лимит"
+                );
+                Ok((a, b))
+            };
+            let (a, b) = selection()?;
+            let len = send(WM_GETTEXTLENGTH, 0, 0)?;
+            ensure!(len <= 1_048_576, "Документ слишком большой");
+            let mut buf = vec![0u16; len + 1];
+            let count = send(WM_GETTEXT, buf.len(), buf.as_mut_ptr() as isize)?;
+            ensure!(
+                count <= len && selection()? == (a, b),
+                "Выделение изменилось"
+            );
+            let field_id = array::<i32>(field.GetRuntimeId()?, 128)?;
+            ensure!(!field_id.is_empty(), "Не определено поле");
+            Ok(Capture {
+                text: edit_slice(&buf[..count], a, b, rich)?,
+                anchor: cursor_anchor(),
+                hwnd: hwnd.0 as isize,
+                pid,
+                field_id,
+                editable: style & ES_READONLY == 0 && field.CurrentIsEnabled()?.as_bool(),
+            })
+        }
+    }
+
     unsafe fn selected() -> Result<Capture> {
         unsafe {
             let hwnd = GetForegroundWindow();
@@ -443,9 +564,9 @@ mod win {
             let focus_id = array::<i32>(focused.GetRuntimeId()?, 128)?;
             let capture = match capture_element(&focused, hwnd, pid) {
                 Ok(c) => c,
-                Err(primary) => {
-                    child_selection(&automation, &focused, hwnd, pid).map_err(|_| primary)?
-                }
+                Err(primary) => child_selection(&automation, &focused, hwnd, pid)
+                    .or_else(|_| edit_selection(&focused, hwnd, pid))
+                    .map_err(|_| primary)?,
             };
             // The provider may have switched focus while resolving the subtree.
             ensure!(GetForegroundWindow() == hwnd, "Активное окно изменилось");
@@ -1032,6 +1153,15 @@ mod win {
                 ),
                 (-464, 108)
             );
+        }
+        #[test]
+        fn edit_selection_uses_utf16_and_native_line_endings() {
+            let text: Vec<_> = "А🚀\r\nБ\r\nВ".encode_utf16().collect();
+            assert_eq!(edit_slice(&text, 4, 7, true).unwrap(), "Б\r\nВ");
+            assert_eq!(edit_slice(&text, 5, 9, false).unwrap(), "Б\r\nВ");
+            assert!(edit_slice(&text, 2, 3, false).is_err());
+            assert!(edit_slice(&text, 0, 99, true).is_err());
+            assert!(edit_slice(&text, 0, 0, false).is_err());
         }
         fn capture(hwnd: isize, pid: i32, field_id: Vec<i32>) -> Capture {
             Capture {

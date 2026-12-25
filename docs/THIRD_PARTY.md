@@ -10,6 +10,8 @@ not every transitive crate in the lockfiles.
 | GPUI Kit, GPUI Base, GPUI Component, GPUI Kit Assets | 1.0.0; https://github.com/longbridge/gpui-kit | Apache-2.0; separate icon notices |
 | GPUI | 0.3.0; https://github.com/zed-industries/gpui | Apache-2.0 |
 | fxtranslate | 0.5.0; https://docs.rs/crate/fxtranslate/0.5.0 | MPL-2.0 |
+| Spellbook | 0.4.2; https://github.com/helix-editor/spellbook | MPL-2.0 |
+| Hunspell dictionaries | https://github.com/wooorm/dictionaries — dictionary-ru 3.0.0 and dictionary-en 4.0.0 | BSD-3-Clause (RU), MIT and BSD (EN); notices in `models/spelling/{ru,en}/license` |
 | ort | 2.0.0-rc.10; https://github.com/pykeio/ort | MIT OR Apache-2.0 |
 | tokenizers | 0.21.4; https://github.com/huggingface/tokenizers | Apache-2.0 |
 | ONNX Runtime CPU x64 | https://github.com/microsoft/onnxruntime/releases/tag/v1.22.0 | MIT, with separate third-party notices |
