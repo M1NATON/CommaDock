@@ -67,3 +67,53 @@ Name: "{autodesktop}\CommaDock"; Filename: "{app}\CommaDock.exe"; Parameters: "-
 [Run]
 Filename: "{app}\CommaDock.exe"; Parameters: "--settings"; WorkingDir: "{app}"; Description: "{cm:LaunchProgram,CommaDock}"; Flags: nowait postinstall skipifsilent runasoriginaluser
 Filename: "{app}\CommaDock.exe"; WorkingDir: "{app}"; Flags: nowait; Check: IsUpdater
+
+[Code]
+function CompareVersion(A, B: String): Integer;
+var
+  PA, PB: Integer;
+  NA, NB: Integer;
+  SA, SB: String;
+begin
+  Result := 0;
+  while (Result = 0) and ((A <> '') or (B <> '')) do
+  begin
+    PA := Pos('.', A);
+    if PA > 0 then begin SA := Copy(A, 1, PA - 1); A := Copy(A, PA + 1, Length(A)); end
+    else begin SA := A; A := ''; end;
+    PB := Pos('.', B);
+    if PB > 0 then begin SB := Copy(B, 1, PB - 1); B := Copy(B, PB + 1, Length(B)); end
+    else begin SB := B; B := ''; end;
+    NA := StrToIntDef(SA, 0);
+    NB := StrToIntDef(SB, 0);
+    if NA < NB then Result := -1
+    else if NA > NB then Result := 1;
+  end;
+end;
+
+function IsUpdater: Boolean;
+begin
+  Result := Pos('/UPDATER=1', Uppercase(GetCmdTail)) > 0;
+end;
+
+function InitializeSetup(): Boolean;
+var
+  Installed: String;
+  Waited: Integer;
+begin
+  Result := True;
+  if IsUpdater then
+    for Waited := 1 to 100 do
+    begin
+      if not CheckForMutexes('Local\CommaDock.Instance.v1') then Break;
+      Sleep(100);
+    end;
+  if RegQueryStringValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{2027EF54-1A18-4AB6-9789-7F5CA21D3486}_is1', 'DisplayVersion', Installed) then
+  begin
+    if CompareVersion(Installed, '{#AppVersion}') > 0 then
+    begin
+      SuppressibleMsgBox('CommaDock ' + Installed + ' is already installed. This setup contains an older version ({#AppVersion}) and will not downgrade it.', mbError, MB_OK, MB_OK);
+      Result := False;
+    end;
+  end;
+end;

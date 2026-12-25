@@ -18,14 +18,16 @@ API-ключ и облачные модели не нужны.
 
 ## Возможности
 
-- Native Rust and GPUI interface.
-- Russian and English spelling via installed Windows spell-check dictionaries.
-- Local punctuation/capitalization models and bidirectional Russian-English translation.
-- No separate text editor or document history.
-- Conservative punctuation and local single-word spelling corrections; ambiguous boundaries are not forced into questions or exclamations.
-- A system tray icon, with settings and clean exit.
-- Configurable shortcut, appearance, translation target, and replace/copy mode.
-- Guarded direct replacement; if the selection or focus changed, the app refuses to paste.
+- Нативный интерфейс на Rust и GPUI.
+- Проверка русской и английской орфографии через установленные словари Windows.
+- Локальные модели пунктуации и регистра, перевод в обе стороны между русским и английским.
+- Нет отдельного текстового редактора и истории документов.
+- Осторожная пунктуация и локальные однословные исправления орфографии: неуверенные границы не превращаются насильно в вопросы или восклицания.
+- Значок в системном трее с настройками и штатным выходом.
+- Необязательная проверка обновлений по публичному GitHub Releases с проверкой SHA-256
+  скачанного установщика до его запуска.
+- Настраиваемые горячая клавиша, оформление, язык перевода и режим замены/копирования.
+- Защищённая прямая замена: если выделение или фокус изменились, приложение откажется вставлять текст.
 
 Это ранний проект для Windows x64. Не все приложения отдают редактируемый текст через
 Windows UI Automation. Поля с паролями исключены. Результаты могут содержать ошибки — проверяйте
@@ -42,7 +44,21 @@ Tab/Shift+Tab, применение — Enter; Escape закрывает пан�
 замены или только копирования в буфер. Новая горячая клавиша применяется после перезапуска
 приложения. Повторный запуск открывает существующие настройки, а не создаёт второй экземпляр.
 
-## Download for Windows
+## Обновления
+
+CommaDock умеет проверять собственную страницу GitHub Releases. Проверка — обычный HTTPS-запрос
+к `api.github.com` для `M1NATON/CommaDock`; текст, данные об использовании и аккаунт не передаются.
+Ничего не скачивается, пока вы не нажмёте **«Скачать»** в разделе «Настройки → Обновления», и ничего
+не запускается, пока размер и SHA-256 не совпадут с опубликованным дайджестом релиза. Проверенный
+установщик хранится в `%LOCALAPPDATA%\CommaDock\updates`.
+
+Автоматическая проверка выполняется один раз при запуске CommaDock; её можно отключить в настройках
+(**«Проверка обновлений → Только вручную»**). В трее также есть пункт **«Проверить обновления…»**.
+Автоматическая установка на месте предлагается только для копии, установленной установщиком;
+portable-сборка, `cargo run` или режим предпросмотра открывают страницу релиза в браузере. Перед
+ручной установкой закройте CommaDock через трей.
+
+## Скачать для Windows
 
 **[Скачать CommaDock 0.3.0 — установщик для Windows x64](https://github.com/M1NATON/CommaDock/releases/tag/v0.3.0)**
 
@@ -112,9 +128,10 @@ models/rupunct. Юнит-тесты сами по себе не доказыва
 Исходный код CommaDock распространяется под лицензией [MIT](LICENSE). Стороннее ПО, значки и веса
 моделей сохраняют свои лицензии.
 
-No selected text is sent to model providers during processing. Direct replacement uses
-Windows UI Automation and temporarily places the result in the clipboard; applications
-with clipboard monitoring may observe it. One-time setup contacts model and runtime
-download hosts. See [Third-party notices](docs/THIRD_PARTY.md) and
-[release checklist](docs/RELEASE.md). The binary installer includes third-party notices and corresponding source archives;
-third-party assets retain their upstream licenses.
+Выделенный текст не отправляется провайдерам моделей при обработке. Прямая замена использует
+Windows UI Automation и временно помещает результат в буфер обмена; приложения с мониторингом
+буфера могут его увидеть. Разовая установка обращается к хостам загрузки моделей и runtime;
+необязательная проверка обновлений обращается к GitHub Releases. См.
+[уведомления сторонних компонентов](docs/THIRD_PARTY.md) и
+[чек-лист релиза](docs/RELEASE.md). Бинарный установщик включает уведомления сторонних компонентов
+и соответствующие архивы исходников; сторонние ассеты сохраняют свои лицензии.

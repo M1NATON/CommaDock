@@ -5349,6 +5349,8 @@ dependencies = [
  "gpui-kit",
  "prooflet-core",
  "raw-window-handle",
+ "serde_json",
+ "sha2",
  "windows 0.62.2",
 ]
 
