@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.3
+
+- Add Ctrl+Shift+Q as a toolbar shortcut without triggering Quit when selected.
+- Register the tray and hotkeys while the interface loads.
+- Show settings after the initial layout to avoid flashing an empty window.
+
 ## 0.4.2
 
 - Fix silent update installation and restart on Windows, including paths with spaces.

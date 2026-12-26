@@ -596,6 +596,21 @@ mod win {
         ensure!(pid == std::process::id(), "Чужое окно");
         Ok(hwnd)
     }
+    pub(crate) fn disable_transitions(window: &gpui_kit::Window) -> Result<()> {
+        use windows::Win32::Graphics::Dwm::{
+            DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute,
+        };
+        let disabled = 1i32;
+        unsafe {
+            DwmSetWindowAttribute(
+                own_hwnd(window)?,
+                DWMWA_TRANSITIONS_FORCEDISABLED,
+                (&raw const disabled).cast(),
+                std::mem::size_of_val(&disabled) as u32,
+            )?;
+        }
+        Ok(())
+    }
     pub(crate) fn popup_id(window: &gpui_kit::Window) -> Result<isize> {
         Ok(own_hwnd(window)?.0 as isize)
     }
@@ -652,7 +667,6 @@ mod win {
                 )?;
             }
             let _ = ShowWindow(hwnd, SW_SHOW);
-            window.activate_window();
             // A user-triggered hotkey is the only activation path; Windows may still deny foreground focus.
             let _ = SetForegroundWindow(hwnd);
             Ok(())
@@ -935,7 +949,7 @@ mod win {
     pub fn hotkeys(
         tx: async_channel::Sender<Event>,
         test: bool,
-        shortcut: crate::preferences::Shortcut,
+        prefs: crate::preferences::Preferences,
     ) {
         use crate::preferences::Shortcut;
         use windows::Win32::UI::{
@@ -953,11 +967,12 @@ mod win {
                 }
             };
             unsafe {
-                let shortcut = if test { Shortcut::AltQ } else { shortcut };
+                let shortcut = if test { Shortcut::AltQ } else { prefs.shortcut };
                 let modifiers = match shortcut {
                     Shortcut::AltQ => MOD_ALT,
                     Shortcut::CtrlAltQ => MOD_CONTROL | MOD_ALT,
                     Shortcut::AltShiftQ => MOD_ALT | MOD_SHIFT,
+                    Shortcut::CtrlShiftQ => MOD_CONTROL | MOD_SHIFT,
                 } | MOD_NOREPEAT;
                 let registered = match RegisterHotKey(None, 1, modifiers, b'Q' as u32) {
                     Ok(()) => true,
@@ -971,7 +986,7 @@ mod win {
                 };
                 let mut conflicts = Vec::new();
                 let mut direct = [false; 3];
-                if !test && crate::preferences::Preferences::load().direct_keys {
+                if !test && prefs.direct_keys {
                     for (index, key) in (b'1'..=b'3').enumerate() {
                         match RegisterHotKey(
                             None,
@@ -1215,7 +1230,8 @@ mod win {
 #[cfg(windows)]
 pub(crate) use win::{
     Capture, Event, clipboard_matches, clipboard_sequence, context_matches, cursor_anchor,
-    hide_popup, hotkeys, popup_id, replace_selection, same_field, show_popup, spelling,
+    disable_transitions, hide_popup, hotkeys, popup_id, replace_selection, same_field, show_popup,
+    spelling,
 };
 #[cfg(not(windows))]
 pub fn spelling(_: &str) -> Result<String> {

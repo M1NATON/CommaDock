@@ -14,14 +14,21 @@ pub enum Shortcut {
     AltQ,
     CtrlAltQ,
     AltShiftQ,
+    CtrlShiftQ,
 }
 impl Shortcut {
-    pub const ALL: [Self; 3] = [Self::AltQ, Self::CtrlAltQ, Self::AltShiftQ];
+    pub const ALL: [Self; 4] = [
+        Self::AltQ,
+        Self::CtrlAltQ,
+        Self::AltShiftQ,
+        Self::CtrlShiftQ,
+    ];
     pub fn label(self) -> &'static str {
         match self {
             Self::AltQ => "Alt+Q",
             Self::CtrlAltQ => "Ctrl+Alt+Q",
             Self::AltShiftQ => "Alt+Shift+Q",
+            Self::CtrlShiftQ => "Ctrl+Shift+Q",
         }
     }
 }
@@ -143,6 +150,7 @@ impl Preferences {
                 match (key, value) {
                     ("shortcut", "ctrl-alt-q") => p.shortcut = Shortcut::CtrlAltQ,
                     ("shortcut", "alt-shift-q") => p.shortcut = Shortcut::AltShiftQ,
+                    ("shortcut", "ctrl-shift-q") => p.shortcut = Shortcut::CtrlShiftQ,
                     ("appearance", "light") => p.appearance = Appearance::Light,
                     ("appearance", "dark") => p.appearance = Appearance::Dark,
                     ("target", "en") => p.target = Target::English,
@@ -166,6 +174,7 @@ impl Preferences {
                 Shortcut::AltQ => "alt-q",
                 Shortcut::CtrlAltQ => "ctrl-alt-q",
                 Shortcut::AltShiftQ => "alt-shift-q",
+                Shortcut::CtrlShiftQ => "ctrl-shift-q",
             },
             match self.appearance {
                 Appearance::System => "system",
@@ -243,7 +252,10 @@ mod tests {
             startup_notice: true,
             start_hidden: false,
         };
-        assert_eq!(Preferences::parse(&p.encode()), p)
+        for shortcut in Shortcut::ALL {
+            let prefs = Preferences { shortcut, ..p };
+            assert_eq!(Preferences::parse(&prefs.encode()), prefs);
+        }
     }
     #[test]
     fn invalid_falls_back() {

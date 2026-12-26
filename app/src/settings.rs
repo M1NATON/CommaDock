@@ -112,6 +112,8 @@ pub fn open(cx: &mut App) {
             window_min_size: Some(size(px(488.), px(420.))),
             titlebar: None,
             is_resizable: true,
+            show: false,
+            focus: false,
             ..Default::default()
         },
         cx,
@@ -124,6 +126,7 @@ pub fn open(cx: &mut App) {
             s.opening = false;
             if let Ok((h, _)) = result {
                 s.handle = Some(h);
+                let _ = h.update(cx, |_, w, _| w.activate_window());
             }
         });
     })
@@ -248,6 +251,7 @@ impl Choice {
 }
 impl SettingsView {
     fn new(w: &mut Window, cx: &mut Context<Self>) -> Self {
+        let _ = crate::platform::disable_transitions(w);
         w.set_window_title("Настройки · CommaDock");
         let p = *cx.global::<Preferences>();
         crate::preferences::apply(p, w, cx);

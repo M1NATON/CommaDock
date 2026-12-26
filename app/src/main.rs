@@ -165,7 +165,13 @@ struct Strip {
     _activation: Subscription,
 }
 impl Strip {
-    fn new(window: &mut Window, cx: &mut Context<Self>, preview: bool, test_hotkey: bool) -> Self {
+    fn new(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        preview: bool,
+        test_hotkey: bool,
+        rx: async_channel::Receiver<platform::Event>,
+    ) -> Self {
         window.set_window_title(if preview {
             "CommaDock · Preview"
         } else {
@@ -180,18 +186,12 @@ impl Strip {
             focus.focus(window, cx);
         }
         let engine = Engine::new(models_dir());
-        let (tx, rx) = async_channel::bounded(2);
-        if preview {
-            drop(tx)
-        } else {
-            platform::hotkeys(tx, test_hotkey, cx.global::<Preferences>().shortcut);
-            if !test_hotkey {
-                std::thread::spawn(|| {
-                    std::thread::sleep(Duration::from_secs(3));
-                    update::cleanup_old_installers();
-                    update::auto_check();
-                });
-            }
+        if !preview && !test_hotkey {
+            std::thread::spawn(|| {
+                std::thread::sleep(Duration::from_secs(3));
+                update::cleanup_old_installers();
+                update::auto_check();
+            });
         }
         let activation = cx.observe_window_activation(window, |this, window, _| {
             if !this.preview && !this.busy && !window.is_window_active() {
@@ -910,8 +910,8 @@ fn main() {
     }
     let preview = std::env::args().any(|a| a == "--preview");
     let test_hotkey = std::env::args().any(|a| a == "--test-hotkey");
-    let _instance = if preview || test_hotkey || std::env::args().any(|a| a == "--settings-preview")
-    {
+    let settings_preview = std::env::args().any(|a| a == "--settings-preview");
+    let _instance = if preview || test_hotkey || settings_preview {
         None
     } else {
         match tray::Instance::acquire() {
@@ -926,11 +926,18 @@ fn main() {
             }
         }
     };
+    let prefs = Preferences::load();
+    let (tx, rx) = async_channel::bounded(2);
+    if preview || settings_preview {
+        drop(tx);
+    } else {
+        platform::hotkeys(tx, test_hotkey, prefs);
+    }
     application().with_assets(assets::Assets).run(move |cx| {
         init(cx);
-        cx.set_global(Preferences::load());
+        cx.set_global(prefs);
         cx.set_global(settings::SettingsWindow::default());
-        if std::env::args().any(|a| a == "--settings-preview") {
+        if settings_preview {
             settings::open(cx);
             return;
         }
@@ -945,21 +952,29 @@ fn main() {
             KeyBinding::new("ctrl-4", OpenTools, Some("Prooflet")),
             KeyBinding::new("enter", ConfirmReview, Some("Prooflet")),
             KeyBinding::new("escape", HidePopup, Some("Prooflet")),
-            KeyBinding::new("ctrl-shift-q", QuitProoflet, Some("Prooflet")),
         ]);
+        if prefs.shortcut != preferences::Shortcut::CtrlShiftQ {
+            cx.bind_keys([KeyBinding::new(
+                "ctrl-shift-q",
+                QuitProoflet,
+                Some("Prooflet"),
+            )]);
+        }
         let bounds = Bounds::centered(None, size(px(BAR_WIDTH), px(38.)), cx);
         open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: None,
                 kind: WindowKind::PopUp,
+                show: preview,
+                focus: preview,
                 is_resizable: false,
                 is_minimizable: false,
                 window_min_size: Some(size(px(BAR_WIDTH), px(38.))),
                 ..Default::default()
             },
             cx,
-            move |w, cx| cx.new(|cx| Strip::new(w, cx, preview, test_hotkey)),
+            move |w, cx| cx.new(|cx| Strip::new(w, cx, preview, test_hotkey, rx)),
         )
         .detach_and_log_err(cx);
     });
